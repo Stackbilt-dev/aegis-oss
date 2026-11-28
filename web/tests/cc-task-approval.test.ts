@@ -61,7 +61,7 @@ function app() {
 }
 const post = (path: string) => app().request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 
-describe('migration 0002', () => {
+describe('migration 0004', () => {
   it('adds approved_at/approved_by to a cc_tasks table that predates approval tracking', () => {
     const old = new DatabaseSync(':memory:');
     old.exec(CC_TASKS_DDL.replace(/,\s*approved_at TEXT[^\n]*\n\s*approved_by TEXT[^\n]*\n/, '\n'));
