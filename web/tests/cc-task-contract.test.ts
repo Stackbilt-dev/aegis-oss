@@ -259,6 +259,33 @@ describe('CCTask invariant: proposed_task_needs_approval', () => {
   it('passes when a proposed task is still pending', () => {
     expect(check({ authority: 'proposed', status: 'pending' })).toBe(true);
   });
+
+  it('passes when an approved proposed task is set running', () => {
+    expect(check({ authority: 'proposed', status: 'running', approvedAt: '2026-11-27 12:00:00' })).toBe(true);
+  });
+
+  it('violates when a proposed task with approvedAt null is set running', () => {
+    expect(check({ authority: 'proposed', status: 'running', approvedAt: null })).toBe('Proposed tasks require approval before execution');
+  });
+});
+
+describe('CCTask schema: approval fields', () => {
+  it('defaults approvedAt and approvedBy to null', () => {
+    const parsed = schema.parse(validEntity());
+    expect(parsed.approvedAt).toBeNull();
+    expect(parsed.approvedBy).toBeNull();
+  });
+
+  it('accepts a timestamp and an approver', () => {
+    const parsed = schema.parse(validEntity({ approvedAt: '2026-11-27 12:00:00', approvedBy: 'rest' }));
+    expect(parsed.approvedAt).toBe('2026-11-27 12:00:00');
+    expect(parsed.approvedBy).toBe('rest');
+  });
+
+  it('rejects non-string approvedAt and approvedBy', () => {
+    expect(() => schema.parse(validEntity({ approvedAt: 123 }))).toThrow();
+    expect(() => schema.parse(validEntity({ approvedBy: true }))).toThrow();
+  });
 });
 
 describe('CCTask invariant: completed_has_timestamp', () => {
