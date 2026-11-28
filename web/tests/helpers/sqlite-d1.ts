@@ -52,8 +52,19 @@ export function createSqliteD1(schemaSql: string): D1Database & { raw: DatabaseS
       raw.exec(sql);
       return { count: 0, duration: 0 };
     },
-    async batch() {
-      throw new Error('sqlite-d1: batch not implemented');
+    // Like D1: the statements run in order inside one transaction, and any
+    // failure rolls all of them back.
+    async batch(statements: Array<{ run(): Promise<unknown> }>) {
+      raw.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        raw.exec('COMMIT');
+        return results;
+      } catch (error) {
+        raw.exec('ROLLBACK');
+        throw error;
+      }
     },
     async dump() {
       throw new Error('sqlite-d1: dump not implemented');

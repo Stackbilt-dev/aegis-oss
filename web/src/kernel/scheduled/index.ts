@@ -31,7 +31,7 @@ import { runSocialEngagement } from './social-engage.js';
 import { runDevActivity } from './dev-activity.js';
 import { runIssueProposer } from './issue-proposer.js';
 import { InMemoryErrorTracker } from '../../lib/observability/errors.js';
-import { getChainHead, writeTaskAuditRecord } from './task-audit.js';
+import { getChainHead, prepareTaskAuditRecord } from './task-audit.js';
 
 export function buildImgForgeConfig(env: EdgeEnv): ImgForgeConfig | undefined {
   if (!env.imgForgeFetcher || !env.imgForgeSbSecret || !operatorConfig.integrations.imgForge.enabled) {
@@ -92,6 +92,35 @@ async function recordTaskRun(
   }
 }
 
+// Record a run: the task_runs row and, while the audit chain is live, its
+// audit record, sent as one db.batch() -- one D1 query, the same count as the
+// task_runs row alone (Workers Free allows 50 per invocation, #107). A batch
+// is atomic; if it fails, the task_runs row is written alone and the chain
+// head stays where it was, so the chain never skips a record it didn't store.
+async function recordRun(
+  env: EdgeEnv,
+  state: RunState,
+  name: string,
+  status: 'ok' | 'error',
+  durationMs: number,
+  errorMessage?: string,
+): Promise<void> {
+  if (state.chainHead !== null) {
+    try {
+      const audit = await prepareTaskAuditRecord(env.db, {
+        taskName: name, status, durationMs, errorMessage, chainHead: state.chainHead,
+      });
+      const run = env.db.prepare(
+        'INSERT INTO task_runs (task_name, status, duration_ms, error_message) VALUES (?, ?, ?, ?)'
+      ).bind(name, status, durationMs, errorMessage ?? null);
+      await env.db.batch([run, audit.statement]);
+      state.chainHead = audit.hash;
+      return;
+    } catch { /* audit is best-effort: fall back to the task_runs row alone */ }
+  }
+  await recordTaskRun(env.db, name, status, durationMs, errorMessage);
+}
+
 async function runTask(
   env: EdgeEnv,
   state: RunState,
@@ -103,35 +132,16 @@ async function runTask(
   try {
     await fn(env);
     const duration = Date.now() - start;
-    await recordTaskRun(env.db, name, 'ok', duration);
-
-    // Audit chain: record successful execution
-    try {
-      if (state.chainHead !== null) {
-        state.chainHead = await writeTaskAuditRecord(env.db, {
-          taskName: name, status: 'ok', durationMs: duration, chainHead: state.chainHead,
-        });
-      }
-    } catch { /* audit is best-effort */ }
+    await recordRun(env, state, name, 'ok', duration);
     return { name, status: 'ok', durationMs: duration };
   } catch (err) {
     const duration = Date.now() - start;
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[${kind}] ${name} failed:`, msg);
-    await recordTaskRun(env.db, name, 'error', duration, msg);
+    await recordRun(env, state, name, 'error', duration, msg);
 
     // Error tracker: aggregate for end-of-cycle summary
     state.errorTracker.track(err instanceof Error ? err : new Error(msg));
-
-    // Audit chain: record failure
-    try {
-      if (state.chainHead !== null) {
-        state.chainHead = await writeTaskAuditRecord(env.db, {
-          taskName: name, status: 'error', durationMs: duration,
-          errorMessage: msg, chainHead: state.chainHead,
-        });
-      }
-    } catch { /* audit is best-effort */ }
     return { name, status: 'error', durationMs: duration, error: msg };
   }
 }

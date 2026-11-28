@@ -239,6 +239,22 @@ CREATE INDEX IF NOT EXISTS idx_task_runs_name ON task_runs(task_name, created_at
 CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_task_runs_created ON task_runs(created_at, task_name, status);
 
+-- Tamper-evident task execution trail (kernel/scheduled/task-audit.ts).
+-- Each row's prev_hash is the previous row's hash in the same namespace.
+CREATE TABLE IF NOT EXISTS task_audit_chain (
+  record_id TEXT PRIMARY KEY,
+  namespace TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  timestamp TEXT NOT NULL,                       -- ISO-8601 with ms, part of the hashed record
+  payload TEXT NOT NULL DEFAULT '{}',            -- JSON
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_audit_chain_ns ON task_audit_chain(namespace, created_at);
+
 -- ─── Shadow Mode: Dual-Write Tracking ───────────────────────
 
 CREATE TABLE IF NOT EXISTS shadow_writes (
