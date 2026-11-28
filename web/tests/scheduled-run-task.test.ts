@@ -175,6 +175,41 @@ describe('createAegisApp', () => {
     expect(consolidation).toHaveBeenCalledTimes(1);
   });
 
+  it('without buildEnv the routes are not mounted (a default env could make tasks skip work)', async () => {
+    const aegis = createAegisApp({ operator: operatorConfig, scheduledTasks: [{ name: 'my-task', phase: 'cron', run: async () => {} }] });
+    const res = await aegis.app.request('/api/scheduled-tasks/my-task/run', {
+      method: 'POST', headers: { Authorization: 'Bearer secret' },
+    }, { AEGIS_TOKEN: 'secret', DB: db });
+    expect(res.status).toBe(404);
+    expect(aegis.coreRoutes.scheduledTasks).toBeUndefined();
+    expect(await aegis.runScheduledTask(env(), 'my-task')).toMatchObject({ kind: 'ran', source: 'extension' });
+  });
+
+  it('a manual run gets the env from the configured builder, the one cron uses', async () => {
+    let seen: unknown;
+    const aegis = createAegisApp({
+      operator: operatorConfig,
+      scheduledTasks: [{ name: 'needs-wiki', phase: 'cron', run: async (e: any) => { seen = e.wikiBinding; } }],
+      buildEnv: (raw: any) => ({ ...env(), wikiBinding: raw.WIKI }) as unknown as EdgeEnv,
+    });
+    const res = await aegis.app.request('/api/scheduled-tasks/needs-wiki/run', {
+      method: 'POST', headers: { Authorization: 'Bearer secret' },
+    }, { AEGIS_TOKEN: 'secret', DB: db, WIKI: 'wiki-binding' });
+    expect(res.status).toBe(200);
+    expect(seen).toBe('wiki-binding');
+  });
+
+  it('hands the run to waitUntil so a client disconnect does not cancel it', async () => {
+    const waitUntil = vi.fn();
+    const a = new Hono<any>();
+    a.route('/', createScheduledTaskRoutes({ buildEnv: () => env() }));
+    const res = await a.request('/api/scheduled-tasks/consolidation/run', { method: 'POST' }, { DB: db },
+      { waitUntil, passThroughOnException: () => {} } as unknown as ExecutionContext);
+    expect(res.status).toBe(200);
+    expect(waitUntil).toHaveBeenCalledTimes(1);
+    await expect(waitUntil.mock.calls[0][0]).resolves.toMatchObject({ kind: 'ran' });
+  });
+
   it('the cron cycle still runs extension tasks and records them', async () => {
     // Only the extension loop is observable cheaply; core tasks are covered above.
     const run = vi.fn(async () => { throw new Error('ext fail'); });

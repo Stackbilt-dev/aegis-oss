@@ -105,7 +105,7 @@ Core routes mounted automatically:
 - `GET/POST /api/cc-tasks` — Claude Code task queue
 - `GET /api/pages/:id` — static pages
 - `GET/POST /api/dynamic-tools` — runtime tool management
-- `GET /api/scheduled-tasks`, `POST /api/scheduled-tasks/:name/run` — list scheduled tasks, or run one now (operator token required; skips the cycle's hour gates, not a task's own gates). Also `aegis.runScheduledTask(env, name)`.
+- `GET /api/scheduled-tasks`, `POST /api/scheduled-tasks/:name/run` — list scheduled tasks, or run one now (operator token required; mounted when you pass `buildEnv`, the env builder your `scheduled` handler uses; skips the cycle's hour gates, not a task's own gates). Also `aegis.runScheduledTask(env, name)`.
 
 Core scheduled tasks (heartbeat + cron phases):
 - Memory consolidation, pruning, and reflection

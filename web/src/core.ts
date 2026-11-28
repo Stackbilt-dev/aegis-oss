@@ -16,7 +16,6 @@ import type { OperatorConfig, Product, SelfModel } from './operator/types.js';
 import { setOperatorConfig } from './operator/index.js';
 import { bearerAuth } from './auth.js';
 import { runScheduledTasks, runExtensionTask, runNamedScheduledTask, type NamedTaskRun } from './kernel/scheduled/index.js';
-import { buildEdgeEnv } from './edge-env.js';
 
 // Core route modules
 import { health, setAppVersion } from './routes/health.js';
@@ -123,9 +122,12 @@ export interface AegisAppConfig {
   scheduledTasks?: ScheduledTaskPlugin<any>[];
 
   /**
-   * Builds the env a manual run (POST /api/scheduled-tasks/:name/run) passes
-   * to the task. Defaults to buildEdgeEnv(env, ctx). Pass the same builder
-   * your `scheduled` handler uses when your tasks need extra EdgeEnv fields.
+   * The env builder your `scheduled` handler uses. When set, createAegisApp
+   * mounts the operator-only manual-run routes (GET /api/scheduled-tasks,
+   * POST /api/scheduled-tasks/:name/run), which build each run's env with it,
+   * so a manual run sees exactly what the cron run sees. Unset, the routes are
+   * not mounted; aegis.runScheduledTask(env, name) still works with an env you
+   * build yourself.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   buildEnv?: (env: any, ctx?: ExecutionContext) => EdgeEnv;
@@ -164,8 +166,8 @@ export interface AegisApp {
   /**
    * Run one core or extension scheduled task by name, now (#80). Skips the
    * cron cycle's hour gates and an extension's frequencyHours/utcHours, but
-   * not a task's own internal gates. Also served, operator-only, at
-   * POST /api/scheduled-tasks/:name/run.
+   * not a task's own internal gates. When `buildEnv` is configured it is also
+   * served, operator-only, at POST /api/scheduled-tasks/:name/run.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   runScheduledTask: (env: any, name: string) => Promise<NamedTaskRun>;
@@ -272,11 +274,12 @@ export function createAegisApp(config: AegisAppConfig): AegisApp {
   }
 
   // ── Manual task runs (operator-only via bearerAuth) ──
-  const scheduledTaskRoutes = createScheduledTaskRoutes({
-    extensionTasks,
-    buildEnv: config.buildEnv ?? buildEdgeEnv,
-  });
-  app.route('/', scheduledTaskRoutes);
+  // Only with the consumer's own env builder: a default builder could lack
+  // bindings the consumer's tasks check, and they would skip work yet report ok.
+  const scheduledTaskRoutes = config.buildEnv
+    ? createScheduledTaskRoutes({ extensionTasks, buildEnv: config.buildEnv })
+    : undefined;
+  if (scheduledTaskRoutes) app.route('/', scheduledTaskRoutes);
 
   const coreRoutes = {
     health,
@@ -290,7 +293,7 @@ export function createAegisApp(config: AegisAppConfig): AegisApp {
     messages,
     chatWs,
     dynamicTools: dynamicToolsRoutes,
-    scheduledTasks: scheduledTaskRoutes,
+    ...(scheduledTaskRoutes ? { scheduledTasks: scheduledTaskRoutes } : {}),
   };
 
   return { app, runScheduled, runScheduledTask, coreRoutes, executorPlugins, mcpToolPlugins };
