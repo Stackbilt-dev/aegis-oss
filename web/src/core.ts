@@ -15,7 +15,8 @@ import type { KernelIntent, DispatchResult, Executor, CognitiveState } from './k
 import type { OperatorConfig, Product, SelfModel } from './operator/types.js';
 import { setOperatorConfig } from './operator/index.js';
 import { bearerAuth } from './auth.js';
-import { runScheduledTasks } from './kernel/scheduled/index.js';
+import { runScheduledTasks, runExtensionTask, runNamedScheduledTask, type NamedTaskRun } from './kernel/scheduled/index.js';
+import { buildEdgeEnv } from './edge-env.js';
 
 // Core route modules
 import { health, setAppVersion } from './routes/health.js';
@@ -29,6 +30,7 @@ import { ccTasks } from './routes/cc-tasks.js';
 import { messages } from './routes/messages.js';
 import { chatWs } from './routes/chat-ws.js';
 import { dynamicToolsRoutes } from './routes/dynamic-tools.js';
+import { createScheduledTaskRoutes } from './routes/scheduled-tasks.js';
 
 // ─── Scheduled Task Plugin ──────────────────────────────────
 // Register custom scheduled tasks that run alongside core tasks.
@@ -120,6 +122,14 @@ export interface AegisAppConfig {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   scheduledTasks?: ScheduledTaskPlugin<any>[];
 
+  /**
+   * Builds the env a manual run (POST /api/scheduled-tasks/:name/run) passes
+   * to the task. Defaults to buildEdgeEnv(env, ctx). Pass the same builder
+   * your `scheduled` handler uses when your tasks need extra EdgeEnv fields.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  buildEnv?: (env: any, ctx?: ExecutionContext) => EdgeEnv;
+
   /** Additional executors to register */
   executors?: ExecutorPlugin[];
 
@@ -150,6 +160,15 @@ export interface AegisApp {
   // Accepts any EdgeEnv superset — consumers may add service binding fields
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   runScheduled: (env: any) => Promise<void>;
+
+  /**
+   * Run one core or extension scheduled task by name, now (#80). Skips the
+   * cron cycle's hour gates and an extension's frequencyHours/utcHours, but
+   * not a task's own internal gates. Also served, operator-only, at
+   * POST /api/scheduled-tasks/:name/run.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  runScheduledTask: (env: any, name: string) => Promise<NamedTaskRun>;
 
   /** Core route instances (for consumers who want manual composition instead of the factory) */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -244,21 +263,20 @@ export function createAegisApp(config: AegisAppConfig): AegisApp {
       if (task.utcHours && !task.utcHours.includes(hour)) continue;
       if (task.frequencyHours && hour % task.frequencyHours !== 0) continue;
 
-      const start = Date.now();
-      try {
-        await task.run(env);
-        await env.db.prepare(
-          'INSERT INTO task_runs (task_name, status, duration_ms) VALUES (?, ?, ?)',
-        ).bind(task.name, 'ok', Date.now() - start).run().catch(() => {});
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[ext:${task.phase}] ${task.name} failed:`, msg);
-        await env.db.prepare(
-          'INSERT INTO task_runs (task_name, status, duration_ms, error_message) VALUES (?, ?, ?, ?)',
-        ).bind(task.name, 'error', Date.now() - start, msg).run().catch(() => {});
-      }
+      await runExtensionTask(env, task);
     }
   }
+
+  function runScheduledTask(env: EdgeEnv, name: string): Promise<NamedTaskRun> {
+    return runNamedScheduledTask(env, name, extensionTasks);
+  }
+
+  // ── Manual task runs (operator-only via bearerAuth) ──
+  const scheduledTaskRoutes = createScheduledTaskRoutes({
+    extensionTasks,
+    buildEnv: config.buildEnv ?? buildEdgeEnv,
+  });
+  app.route('/', scheduledTaskRoutes);
 
   const coreRoutes = {
     health,
@@ -272,9 +290,10 @@ export function createAegisApp(config: AegisAppConfig): AegisApp {
     messages,
     chatWs,
     dynamicTools: dynamicToolsRoutes,
+    scheduledTasks: scheduledTaskRoutes,
   };
 
-  return { app, runScheduled, coreRoutes, executorPlugins, mcpToolPlugins };
+  return { app, runScheduled, runScheduledTask, coreRoutes, executorPlugins, mcpToolPlugins };
 }
 
 // ─── Re-export core types ───────────────────────────────────

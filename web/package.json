@@ -63,6 +63,7 @@
     "./routes/cc-tasks": "./src/routes/cc-tasks.ts",
     "./routes/pages": "./src/routes/pages.ts",
     "./routes/dynamic-tools": "./src/routes/dynamic-tools.ts",
+    "./routes/scheduled-tasks": "./src/routes/scheduled-tasks.ts",
     "./adapters/voice": "./src/adapters/voice/cloudflare-agent.ts",
     "./durable-objects/chat-session": "./src/durable-objects/chat-session.ts",
     "./durable-objects/chat-session-auth": "./src/durable-objects/chat-session-auth.ts",

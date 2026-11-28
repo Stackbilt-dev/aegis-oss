@@ -14,6 +14,7 @@ import { runScheduledTasks } from './kernel/scheduled/index.js';
 import type { Env } from './types.js';
 import { handleMcpRequest } from './mcp-server.js';
 import { buildEdgeEnv } from './edge-env.js';
+import { scheduledTasks } from './routes/scheduled-tasks.js';
 
 // Core route modules
 import { health } from './routes/health.js';
@@ -51,6 +52,7 @@ app.route('/', content);
 app.route('/', codebeast);
 app.route('/', bluesky);
 app.route('/', dynamicToolsRoutes);
+app.route('/', scheduledTasks);
 
 // ─── OAuth 2.1 Provider (wraps /mcp with token auth) ────────
 
