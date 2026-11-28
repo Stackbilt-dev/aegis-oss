@@ -578,7 +578,7 @@ export function createTaskExecutorDO(config: TaskExecutorConfig) {
           .run();
         if (!completed.meta?.changes) {
           console.warn(`[task-executor-do] ${task.id.slice(0, 8)} ended while not running (cancelled?); recording ${published.prUrl} only`);
-          await this.env.DB.prepare('UPDATE cc_tasks SET pr_url = ?, branch = ? WHERE id = ?')
+          await this.env.DB.prepare("UPDATE cc_tasks SET pr_url = ?, branch = ? WHERE id = ? AND status = 'cancelled'")
             .bind(published.prUrl, published.branch, task.id).run();
         }
 
