@@ -111,9 +111,33 @@ A principal name doubles as the runner's Durable Object name. Every inbox functi
 ### Safety net
 A lost notify (for example, the Worker failing between the insert and the notify) leaves an event pending with no alarm. Have your hourly cron call `notifyRunner` for each active principal, so nothing waits longer than an hour.
 
+## Timers
+
+`@stackbilt/aegis-core/kernel/timers` (step 4). A timer is a row in `agent_timers` that becomes an inbox event when it's due. The scheduler only inserts into `agent_events`; it never starts work itself.
+
+- **One-shot timers** (`rrule` null) fire once and are then `done`. Use them for follow-ups the agent sets for itself.
+- **Recurring timers** take a small RRULE subset: `FREQ=MINUTELY|HOURLY|DAILY|WEEKLY` with an optional `INTERVAL` (1–1000), at least 5 minutes apart. After each fire the timer moves to the first occurrence after now, keeping its phase in UTC. `DAILY` and `WEEKLY` are fixed 24 h and 7 d periods, so local wall-clock times shift by an hour across DST. Missed occurrences are skipped, not replayed. A recurring timer whose rule stops parsing is retired (`done`) and reported.
+- **Exactly once per occurrence.** Each fire is one `db.batch()`:
+  - It inserts the event (`source = 'timer'`, `sourceId = "<timer id>@<due_at>"`) only while the timer is still active at that occurrence, so a cancel that lands mid-run wins.
+  - It compare-and-sets the timer row to its next occurrence.
+  - The batch commits both or neither. A second scheduler on the same occurrence changes nothing.
+  - `fireDueTimers` returns only principals with a new event. If a notify fails, the runner learns about the event through its next alarm or notify (see [Safety net](#safety-net)).
+- **Due dates.** `due_at` is stored as ISO text and compared as text, so a timer's due date must fall between 1970 and 9999.
+- **Caps.** Each principal can hold at most a set number of active timers per creator: `agent` 20, `operator` 200, `system` 500. The defaults can be overridden. The check and the insert are one statement.
+- **API.** `createTimer`, `cancelTimer`, `listTimers`, `fireDueTimers({ now, limit })` and `nextOccurrence`. `fireDueTimers` returns the principals that got a new event, so you can notify their runners.
+- **Wiring is opt-in.** Nothing in core fires timers on its own.
+  - Add `createTimerSchedulerTask({ notify: (env, p) => notifyRunner(env.AGENT_RUNNER, p) })` to `createAegisApp({ scheduledTasks })`. Timers then fire within one scheduler tick of their due time; the core cron is hourly.
+  - Or call `fireDueTimers` from your runner's alarm for tighter timing.
+- **Agent tools.** `FOLLOWUP_TOOLS` (`set_followup(due_at, note, ref)`, `cancel_followup(id)`) and `handleFollowupTool(db, name, input, { principal })`.
+  - Follow-ups are one-shot `followup` events, at most 365 days ahead, and `due_at` needs a timezone.
+  - An agent can cancel only its own follow-ups.
+  - The tools aren't added to any context by default; give them to the runs that should have them.
+- Existing databases need `migrations/0006_agent_timers.sql`.
+
 ## Not yet
 
 - Folding events that arrive mid-run into the current run, or interrupting it
 - Resuming deferred events from approvals (step 2)
-- The outbox (step 3) and timers (step 4)
-- Pruning old `done`/`failed` rows
+- The outbox (step 3)
+- Moving `inbox-processor` and scheduled plugins onto events and timers (step 5)
+- Pruning old `done`/`failed` rows, and finished timers

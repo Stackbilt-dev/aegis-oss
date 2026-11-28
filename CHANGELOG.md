@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- **Timers for the always-on run model (`@stackbilt/aegis-core/kernel/timers`, #100 step 4).** A timer becomes an inbox event when it's due; the scheduler only ever inserts into `agent_events`.
+  - **Kinds:** one-shot timers (follow-ups) and recurring timers (`FREQ=MINUTELY|HOURLY|DAILY|WEEKLY;INTERVAL=n`, at least 5 minutes apart, missed occurrences skipped).
+  - **Exactly once per occurrence:** each fire uses the inbox dedup, with `sourceId = "<timer id>@<due_at>"`.
+  - **Caps:** active timers are capped per principal and creator (agent 20).
+  - **API:** `createTimer`, `cancelTimer`, `listTimers`, `fireDueTimers` and `createTimerSchedulerTask({ notify })`, plus the agent tools `set_followup` and `cancel_followup` (`FOLLOWUP_TOOLS`, `handleFollowupTool`).
+  - **Opt-in:** nothing in core fires timers or offers the tools until you wire them in, so existing deployments are unchanged.
+  - **Migration:** the new table is in `schema.sql`; existing databases need `migrations/0006_agent_timers.sql`. See [docs/agent-events.md#timers](docs/agent-events.md#timers).
 - **Run one scheduled task by name, now (#80).** `POST /api/scheduled-tasks/:name/run` runs a single core or extension task and returns `{ name, status, durationMs, error?, source }`. It returns 200 when the task succeeded, 500 when it threw, 404 for an unknown name, and 409 when two tasks share the name. `GET /api/scheduled-tasks` lists the names. Both routes sit behind the operator bearer token like every other `/api` route. A manual run skips the cron cycle's hour gates (for example issue-watcher's 2-hourly slot, the goals/self-improvement split, and an extension's `frequencyHours`/`utcHours`) but not a task's own internal gates (watermarks, once-a-day checks). It records a `task_runs` row exactly like a cycle run, and is handed to `ctx.waitUntil`, so a client disconnect doesn't cancel it at once. A fetch request has tighter time limits than a cron trigger, and `waitUntil` only extends about 30 s past a disconnect, so a task that runs long under cron can be cut off on a manual run. The bundled Worker mounts the routes. `createAegisApp()` mounts them only when you pass `buildEnv`, the same env builder your `scheduled` handler uses. A manual run must see the env cron sees: a task missing a binding it checks (the wiki binding consolidation uses, for example) would skip its work and still report `ok`.
   - In code: `runScheduledTask(env, name)` and `listCoreScheduledTasks()` from `@stackbilt/aegis-core/kernel/scheduled`, and `aegis.runScheduledTask(env, name)` on the app, which includes extension tasks and works with or without `buildEnv`.
   - Limits:

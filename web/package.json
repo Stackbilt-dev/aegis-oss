@@ -42,6 +42,7 @@
     "./kernel/executors": "./src/kernel/executors/index.ts",
     "./kernel/events": "./src/kernel/events.ts",
     "./kernel/runner": "./src/kernel/runner.ts",
+    "./kernel/timers": "./src/kernel/timers.ts",
     "./kernel/scheduled": "./src/kernel/scheduled/index.ts",
     "./kernel/scheduled/dreaming": "./src/kernel/scheduled/dreaming.ts",
     "./kernel/scheduled/issue-watcher": "./src/kernel/scheduled/issue-watcher.ts",
