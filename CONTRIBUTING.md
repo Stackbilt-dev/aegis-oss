@@ -32,7 +32,7 @@ web/
     lib/               # Shared libraries (observability, audit-chain)
   tests/               # Vitest test suite
   schema.sql           # D1 database schema
-scripts/               # Deploy, taskrunner, hooks
+scripts/               # Deploy, taskrunner, hooks, local CI
 .ai/                   # ADF governance context
 docs/                  # User-facing documentation
 ```
@@ -176,6 +176,23 @@ When adding or modifying a contract, also update (or create) the corresponding `
 - **Authority** — assert which roles are permitted and excluded per operation
 
 Derive all fixtures directly from the contract — no mocks, no D1. Import the contract object and call `.schema.parse()`, `.operations.*.input.parse()`, `.states.transitions`, and `.invariants[].check()` directly.
+
+## Running the CI checks locally
+
+`scripts/local-ci.sh` runs the same commands as the CI and governance workflows on a clean copy of a commit. It's for when GitHub Actions isn't running. It needs Linux (or WSL on Windows) and Node 22:
+
+```bash
+git fetch origin
+scripts/local-ci.sh                  # HEAD, with governance checks against origin/main
+scripts/local-ci.sh <head> <base>    # any local commits or refs
+scripts/local-ci.sh <head> -         # CI only, as on a push to main
+```
+
+- It passed only if the last line is `PASS <sha>`. If that commit changes, run it again.
+- When you report a result, say that it's a local run, not an Actions check, and include any `WARNING` or `NOTE` lines. Whether it can stand in for Actions is up to the maintainer.
+- If you change a workflow's steps or Node version, update the script too.
+
+Run `scripts/local-ci.sh --help` for details, including how to use it with Windows worktrees.
 
 ## Pull Requests
 
