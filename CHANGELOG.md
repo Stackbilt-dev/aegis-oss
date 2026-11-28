@@ -3,7 +3,6 @@
 ## Unreleased
 
 ### Added
-<<<<<<< HEAD
 - **Contract invariants and state machines are enforced where the data is written (#75).** The new `contracts/enforce.ts` provides `enforceInvariants(contract, operation, entity)`, which throws a `ContractViolationError` that names each broken invariant, along with `invariantViolations()`. It also provides `sourceStates()`, `terminalStates()`, `sqlIn()` and `sqlNotIn()`, which build `UPDATE` guards from a contract's state machine, so a concurrent write can't slip between a read and the write. They are applied to all four `defineContract` domains:
   - **CCTask:**
     - `POST /api/cc-tasks/:id/start` now returns 404 for an unknown task. It returns 409 for a task that isn't pending, or for an unapproved `proposed` task, with `{ error: 'contract_violation', violations: [{ invariant: 'proposed_task_needs_approval', … }] }`. It used to mark any pending task running and always answered 200.
@@ -16,8 +15,6 @@
   - **Goal:** `updateGoalStatus()` follows the state machine and returns `true` when the goal changed, `false` when it didn't. Its return type changes from `Promise<void>` to `Promise<boolean>`. Repeating a transition (pausing a paused goal) now returns `false`, and MCP reports it as an error instead of a silent success. Completed and failed goals are final; pausing one used to clear `completed_at` and revive it. The `update_goal_status` tool and MCP `aegis_update_goal` report a refused change, and the MCP tool returns it as an error. A goal past its deadline is completed through the same guard.
   - **AgendaItem:** `resolveAgendaItem()` takes its guard from the contract and checks `resolved_has_timestamp`.
   - **MemoryEntry (insights):** promoting to `canonical` requires confidence ≥ 0.9. Every stage write (confirm, refute, promote) is guarded on the stage it read, and canonical entries can't be refuted.
-
-=======
 - **Timers for the always-on run model (`@stackbilt/aegis-core/kernel/timers`, #100 step 4).** A timer becomes an inbox event when it's due; the scheduler only ever inserts into `agent_events`.
   - **Kinds:** one-shot timers (follow-ups) and recurring timers (`FREQ=MINUTELY|HOURLY|DAILY|WEEKLY;INTERVAL=n`, at least 5 minutes apart, missed occurrences skipped).
   - **Exactly once per occurrence:** each fire uses the inbox dedup, with `sourceId = "<timer id>@<due_at>"`.
@@ -25,7 +22,6 @@
   - **API:** `createTimer`, `cancelTimer`, `listTimers`, `fireDueTimers` and `createTimerSchedulerTask({ notify })`, plus the agent tools `set_followup` and `cancel_followup` (`FOLLOWUP_TOOLS`, `handleFollowupTool`).
   - **Opt-in:** nothing in core fires timers or offers the tools until you wire them in, so existing deployments are unchanged.
   - **Migration:** the new table is in `schema.sql`; existing databases need `migrations/0006_agent_timers.sql`. See [docs/agent-events.md#timers](docs/agent-events.md#timers).
->>>>>>> origin/main
 - **Run one scheduled task by name, now (#80).** `POST /api/scheduled-tasks/:name/run` runs a single core or extension task and returns `{ name, status, durationMs, error?, source }`. It returns 200 when the task succeeded, 500 when it threw, 404 for an unknown name, and 409 when two tasks share the name. `GET /api/scheduled-tasks` lists the names. Both routes sit behind the operator bearer token like every other `/api` route. A manual run skips the cron cycle's hour gates (for example issue-watcher's 2-hourly slot, the goals/self-improvement split, and an extension's `frequencyHours`/`utcHours`) but not a task's own internal gates (watermarks, once-a-day checks). It records a `task_runs` row exactly like a cycle run, and is handed to `ctx.waitUntil`, so a client disconnect doesn't cancel it at once. A fetch request has tighter time limits than a cron trigger, and `waitUntil` only extends about 30 s past a disconnect, so a task that runs long under cron can be cut off on a manual run. The bundled Worker mounts the routes. `createAegisApp()` mounts them only when you pass `buildEnv`, the same env builder your `scheduled` handler uses. A manual run must see the env cron sees: a task missing a binding it checks (the wiki binding consolidation uses, for example) would skip its work and still report `ok`.
   - In code: `runScheduledTask(env, name)` and `listCoreScheduledTasks()` from `@stackbilt/aegis-core/kernel/scheduled`, and `aegis.runScheduledTask(env, name)` on the app, which includes extension tasks and works with or without `buildEnv`.
   - Limits:
