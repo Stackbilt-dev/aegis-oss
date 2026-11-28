@@ -265,9 +265,80 @@ The agent chooses each message's recipient, so a sender must never deliver to an
 
 Nothing in core queues or sends through the outbox until you wire it in. Existing databases need `migrations/0008_agent_outbox.sql`.
 
+## Scheduled tasks and agent messages
+
+`@stackbilt/aegis-core/kernel/scheduled-events` (step 5) moves work from the hourly cycle onto events. **It's opt-in, one task at a time.** Without it, every task still runs in the cycle.
+
+```ts
+import { createAegisApp } from '@stackbilt/aegis-core';
+import { createAgentRunnerDO, notifyRunner } from '@stackbilt/aegis-core/durable-objects/agent-runner';
+import { createTimerSchedulerTask } from '@stackbilt/aegis-core/kernel/timers';
+import { createInboxForwardTask, withScheduledEvents } from '@stackbilt/aegis-core/kernel/scheduled-events';
+
+const TIMER_TASKS = ['board-sync'];
+const notify = (env: AppEnv, principal: string) => notifyRunner(env.agentRunner, principal);
+
+export const AgentRunnerDO = createAgentRunnerDO<Env>({
+  // Outside withOutbox() and withApprovals().
+  handle: withScheduledEvents({ env: (env: Env) => buildEnv(env), tasks: TIMER_TASKS }, handler),
+});
+
+const aegis = createAegisApp({
+  operator,
+  eventTasks: [...TIMER_TASKS, 'inbox'], // the hourly cycle skips these
+  scheduledTasks: [createTimerSchedulerTask({ notify }), createInboxForwardTask({ notify })],
+});
+```
+
+Here, `AppEnv` is your `EdgeEnv` plus an `agentRunner` binding, set by your `buildEnv`. If you call `runScheduledTasks` directly, pass it `{ eventTasks }`.
+
+### Tasks on timers
+Create each task's timer **once** (not on every deploy, which would add duplicates):
+
+```ts
+import { createTimer } from '@stackbilt/aegis-core/kernel/timers';
+import { SCHEDULED_TASK_EVENT } from '@stackbilt/aegis-core/kernel/scheduled-events';
+
+await createTimer(env.db, {
+  createdBy: 'operator', dueAt: new Date('2026-06-01T06:00:00Z'), rrule: 'FREQ=HOURLY;INTERVAL=2',
+  eventKind: SCHEDULED_TASK_EVENT, eventPayload: { task: 'board-sync' },
+});
+```
+
+- **`eventTasks` only stops the cycle running a task.** A listed task with no timer (or, for `inbox`, no forwarder) doesn't run. A task with a timer that isn't listed runs both ways. Manual runs still work either way.
+- **Who can start a task:** only timers created by `system` or `operator`, and only for names in `tasks`. Any other `scheduled_task` timer event fails. A `scheduled_task` event that didn't come from a timer goes to your handler like any other event.
+- **Tasks that must stay in the cycle:** listing one of these, or an unknown task, throws at startup.
+  - `escalation` and `heartbeat`, because one passes its results to the other in memory.
+  - Tasks that check the UTC hour or weekday themselves: `argus-heartbeat`, `cognitive-metrics`, `pr-ready`, `entropy`, `social-engage`, `argus-analytics`, `dev-activity`, `feed-watcher`, `cost-report`, `issue-proposer`, `reflection`, `operator-log`, `daily-digest` and `curiosity`. At any other time they do nothing but are still recorded as `ok`, so on a timer they could silently never run.
+- **Timing:** a timer skips the cycle's own hour checks, but not a task's cooldown. If a timer fires during the cooldown, the task does nothing and is recorded as `ok`. The cycle runs heavy tasks in different hours to stay under Workers' limits, so stagger their timers too.
+- **Backlogs:** if timers keep firing while the runner is down, each occurrence adds an event. They can all run back to back once the runner is back, even if the timers were staggered.
+- **Results:** each run is recorded in `task_runs` and the audit chain, as in the cycle. A task that reports an error fails its event and isn't retried; the next occurrence runs as usual. If a run dies before its event is settled, the task can run again.
+- **Audit chain:** if task runs overlap (the cycle, a runner or a manual run), their audit records can share the same previous hash, which forks the chain. Manual runs could already cause this, but timers make it more likely.
+
+### Agent messages
+`createInboxForwardTask` adds an `agent_message` event for each unread `agent_inbox` message to AEGIS. `withScheduledEvents` handles it like the hourly `inbox` task does, with these differences:
+- **Retries:** an error is retried up to the event's `max_attempts`. The hourly task marks the message as read after its first error. After the last attempt, the message is marked as read and the event keeps the error. If the last attempt crashes, or can't build its env, read the message or mark it as read, the event fails but the message stays unread. It isn't forwarded again, and the forward task reports an error in `task_runs` every tick until you fix it (see below).
+- **Duplicates:** a message that has already been read is skipped. A reply is saved together with marking the message as read, so a retry can't reply twice. A retry can still repeat other steps, such as recording a status update to memory.
+- **Order:** messages are handled oldest first, by `created_at` and then `id`. A message being retried can end up after newer ones.
+- **Principals:** forward to one principal only. Each principal gets its own event for a message.
+
+To retry messages that are still unread after their events failed, fix the cause, then delete those events. The next tick forwards the messages again. Use the principal you forward to:
+
+```sql
+DELETE FROM agent_events
+ WHERE principal = 'operator' AND source = 'agent_inbox' AND status = 'failed'
+   AND source_id IN (SELECT id FROM agent_inbox WHERE (recipient = 'aegis' OR recipient = 'all') AND acked_at IS NULL);
+```
+
+Core doesn't create the `agent_inbox` table, so your deployment must. It needs `id TEXT PRIMARY KEY`, `sender`, `recipient`, `channel`, `msg_type`, `subject`, `body`, `created_at` (with a default) and a nullable `acked_at`. Adding the table also lets `agent-dispatch` start writing to it.
+
+### Sharing a batch with your handler
+- **If your handler throws,** only its own events are retried. Task and message events in the same batch still run. The error is saved on each retried event and logged with `console.error`, but it **isn't** in the runner's `/status` errors or `onResult` run errors. The retry and failure counts still are.
+- **If the run dies,** nothing in the batch has been settled yet, so all of it can run again. Your handler runs first, so a task that kills the run can also make your handler's work repeat. Keep side effects idempotent; `withOutbox` already avoids repeating its messages.
+
 ## Not yet
 
 - Folding events that arrive mid-run into the current run, or interrupting it
 - Resuming a session mid-loop after an approval. By design, approvals resume at the tool call (see [Approvals](#approvals)).
-- Moving `inbox-processor` and scheduled plugins onto events and timers (step 5). Until then, existing briefings and alerts still send directly, not through the outbox.
+- Sending core's own briefings and alerts through the outbox. They still send directly, even when their task runs from a timer.
 - Pruning old `done`/`failed` rows, finished timers, and finished runs and outbox messages

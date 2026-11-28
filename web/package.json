@@ -48,6 +48,7 @@
     "./kernel/outbox-senders": "./src/kernel/outbox-senders.ts",
     "./kernel/outbox-eval": "./src/kernel/outbox-eval.ts",
     "./kernel/scheduled": "./src/kernel/scheduled/index.ts",
+    "./kernel/scheduled-events": "./src/kernel/scheduled-events.ts",
     "./kernel/scheduled/dreaming": "./src/kernel/scheduled/dreaming.ts",
     "./kernel/scheduled/issue-watcher": "./src/kernel/scheduled/issue-watcher.ts",
     "./operator": "./src/operator/index.ts",
