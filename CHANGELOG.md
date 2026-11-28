@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Added
+- **Contract invariants and state machines are enforced where the data is written (#75).** The new `contracts/enforce.ts` provides `enforceInvariants(contract, operation, entity)`, which throws a `ContractViolationError` that names each broken invariant, along with `invariantViolations()`. It also provides `sourceStates()`, `terminalStates()`, `sqlIn()` and `sqlNotIn()`, which build `UPDATE` guards from a contract's state machine, so a concurrent write can't slip between a read and the write. They are applied to all four `defineContract` domains:
+  - **CCTask:**
+    - `POST /api/cc-tasks/:id/start` now returns 404 for an unknown task. It returns 409 for a task that isn't pending, or for an unapproved `proposed` task, with `{ error: 'contract_violation', violations: [{ invariant: 'proposed_task_needs_approval', … }] }`. It used to mark any pending task running and always answered 200.
+    - `POST /api/cc-tasks/:id/complete` returns 409 for a task that is already completed, failed or cancelled. It used to overwrite such tasks and could cascade-cancel their dependents. A pending task can still be completed, so a `/start` the task runner lost doesn't cause a re-run.
+    - The sandbox executor no longer overwrites a cancelled task. When the executor or `/complete` already has a PR, its link is recorded on the cancelled row.
+    - `scripts/taskrunner.sh` calls `/start` before any check that can report a result (repo resolution, the auth probe, the repo lock), and checks the response.
+      - On any HTTP answer other than 2xx (409 when another runner took the task or it was cancelled or isn't approved, 404, 5xx), it skips the task: it doesn't run it or report a result.
+      - Without this, a second runner's "Repo not found", "Auth preflight failed" or "Repo locked" result could become the task's final result.
+      - When `/start` gets no HTTP answer at all, it carries on as before.
+  - **Goal:** `updateGoalStatus()` follows the state machine and returns `true` when the goal changed, `false` when it didn't. Its return type changes from `Promise<void>` to `Promise<boolean>`. Repeating a transition (pausing a paused goal) now returns `false`, and MCP reports it as an error instead of a silent success. Completed and failed goals are final; pausing one used to clear `completed_at` and revive it. The `update_goal_status` tool and MCP `aegis_update_goal` report a refused change, and the MCP tool returns it as an error. A goal past its deadline is completed through the same guard.
+  - **AgendaItem:** `resolveAgendaItem()` takes its guard from the contract and checks `resolved_has_timestamp`.
+  - **MemoryEntry (insights):** promoting to `canonical` requires confidence ≥ 0.9. Every stage write (confirm, refute, promote) is guarded on the stage it read, and canonical entries can't be refuted.
 - **Timers for the always-on run model (`@stackbilt/aegis-core/kernel/timers`, #100 step 4).** A timer becomes an inbox event when it's due; the scheduler only ever inserts into `agent_events`.
   - **Kinds:** one-shot timers (follow-ups) and recurring timers (`FREQ=MINUTELY|HOURLY|DAILY|WEEKLY;INTERVAL=n`, at least 5 minutes apart, missed occurrences skipped).
   - **Exactly once per occurrence:** each fire uses the inbox dedup, with `sourceId = "<timer id>@<due_at>"`.

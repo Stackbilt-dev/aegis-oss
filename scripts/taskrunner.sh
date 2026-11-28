@@ -142,7 +142,7 @@ preflight = os.environ.get("PREFLIGHT", "")
 if preflight:
     payload["preflight"] = json.loads(preflight)
 print(json.dumps(payload))
-' | aegis_api POST "/api/cc-tasks/${task_id}/start" -d @-
+' | aegis_api POST "/api/cc-tasks/${task_id}/start" -d @- -o /dev/null -w '%{http_code}'
 }
 
 mark_completed() {
@@ -505,6 +505,30 @@ execute_task() {
     return 0
   fi
 
+  # Claim the task before anything can report a result for it. /next claims
+  # nothing, so another runner may already have this task, or it was
+  # cancelled or isn't approved. The first terminal result is final, so a
+  # runner that doesn't own the task must not report one: every
+  # mark_completed below runs only after this /start succeeded. Any HTTP
+  # answer other than 2xx (409 taken/cancelled/unapproved, 404, 5xx) skips the
+  # task; it stays visible to /next if it is still pending. With no HTTP answer
+  # at all (000: network), carry on: /complete still accepts a pending task.
+  local session_id
+  session_id=$(python3 -c 'import uuid; print(str(uuid.uuid4()))')
+  local start_code
+  start_code=$(mark_started "$task_id" "$session_id")
+  case "$start_code" in
+    2??) ;;
+    000|"")
+      log "│  /start got no HTTP answer; continuing"
+      ;;
+    *)
+      log "└─ /start refused (HTTP ${start_code}): taken by another runner, cancelled, not approved, or a server error. Skipping."
+      finish_task_attempt
+      return 0
+      ;;
+  esac
+
   # Resolve repo path
   local repo_path
   if ! repo_path=$(resolve_repo "$repo"); then
@@ -538,12 +562,6 @@ execute_task() {
     log "│  Auth probe inconclusive (${auth_probe:0:80}), proceeding..."
   fi
 
-  # Generate session ID
-  local session_id
-  session_id=$(python3 -c 'import uuid; print(str(uuid.uuid4()))')
-
-  # Mark as running
-  mark_started "$task_id" "$session_id"
 
   # Acquire per-repo lock to prevent concurrent agents on the same repo
   local repo_hash

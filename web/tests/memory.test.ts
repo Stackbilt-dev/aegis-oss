@@ -1111,7 +1111,7 @@ describe('insights.ts', () => {
 
     it('allows expert to canonical promotion', async () => {
       const db = createMockDb({
-        firstResults: [{ id: 1, validation_stage: 'expert' }],
+        firstResults: [{ id: 1, validation_stage: 'expert', confidence: 0.92 }],
         runMeta: [{ changes: 1 }],
       });
 
@@ -1740,7 +1740,8 @@ describe('agenda.ts', () => {
     it('guards against terminal-state transitions via AND status = active', async () => {
       const db = createMockDb({ runMeta: [{ changes: 1 }] });
       await resolveAgendaItem(db, 42, 'done');
-      expect(db._queries[0].sql).toContain("AND status = 'active'");
+      // Guard derived from the AgendaItem state machine (#75): resolve only from 'active'.
+      expect(db._queries[0].sql).toContain("AND status IN ('active')");
     });
 
     it('accepts dismissed status', async () => {

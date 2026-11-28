@@ -4,6 +4,13 @@ import type { Env } from '../types.js';
 import { classifyTaskFailure, parseTaskPreflight, scoreTaskUtility } from '../task-intelligence.js';
 import { moveBoardItemLocal, linkTaskToBoard } from '../kernel/board.js';
 import { TASK_AUTHORITIES, TASK_CATEGORIES, TASK_RUNNABLE_SQL, validateEnum } from '../schema-enums.js';
+import { CCTaskContract } from '../contracts/cc-task.contract.js';
+import { invariantViolations, sourceStates, terminalStates, sqlIn, sqlNotIn } from '../contracts/enforce.js';
+
+// State guards derived from the contract's state machine (#75).
+const START_FROM_SQL = sqlIn('status', sourceStates(CCTaskContract, 'start'));
+const NOT_TERMINAL_SQL = sqlNotIn('status', terminalStates(CCTaskContract));
+const TERMINAL_STATES = terminalStates(CCTaskContract);
 
 const CC_TASKS_BODY_LIMIT = 256 * 1024;
 
@@ -132,17 +139,42 @@ ccTasks.post('/api/cc-tasks/:id/start', bodyLimit({ maxSize: CC_TASKS_BODY_LIMIT
     .catch(() => ({ session_id: undefined, preflight: undefined }));
   const preflightJson = body.preflight ? JSON.stringify(body.preflight) : null;
 
-  await c.env.DB.prepare(`
-    UPDATE cc_tasks SET status = 'running', session_id = ?, preflight_json = COALESCE(?, preflight_json), started_at = datetime('now')
-    WHERE id = ? AND status = 'pending'
-  `).bind(body.session_id ?? null, preflightJson, taskId).run();
+  const current = await c.env.DB.prepare(
+    'SELECT status, authority, approved_at FROM cc_tasks WHERE id = ?',
+  ).bind(taskId).first<{ status: string; authority: string; approved_at: string | null }>();
+  if (!current) return c.json({ error: 'Task not found' }, 404);
+  if (!sourceStates(CCTaskContract, 'start').includes(current.status)) {
+    return c.json({ error: `Task is ${current.status}; only a pending task can be started` }, 409);
+  }
+  const violations = invariantViolations(CCTaskContract, 'start', {
+    status: 'running', authority: current.authority, approvedAt: current.approved_at,
+  });
+  if (violations.length > 0) {
+    return c.json({ error: 'contract_violation', violations }, 409);
+  }
 
-  // Update board item if linked to a GitHub issue
-  const task = await c.env.DB.prepare(
-    'SELECT github_issue_repo, github_issue_number FROM cc_tasks WHERE id = ?',
-  ).bind(taskId).first<{ github_issue_repo: string | null; github_issue_number: number | null }>();
-  if (task?.github_issue_repo && task.github_issue_number) {
-    await moveBoardItemLocal(c.env.DB, task.github_issue_repo, task.github_issue_number, 'in_progress').catch(() => {});
+  // The same rules again in SQL, so a write between the read and here can't slip past.
+  const started = await c.env.DB.prepare(`
+    UPDATE cc_tasks SET status = 'running', session_id = ?, preflight_json = COALESCE(?, preflight_json), started_at = datetime('now')
+    WHERE id = ? AND ${START_FROM_SQL} AND ${TASK_RUNNABLE_SQL}
+  `).bind(body.session_id ?? null, preflightJson, taskId).run();
+  if (!started.meta.changes) {
+    return c.json({ error: 'Task changed while starting; it is no longer a runnable pending task' }, 409);
+  }
+
+  // The task is running now. Nothing after this may turn the answer into an
+  // error: the task runner treats a non-2xx /start as "not started" and skips
+  // the task, which would leave it running with no owner.
+  try {
+    // Update board item if linked to a GitHub issue
+    const task = await c.env.DB.prepare(
+      'SELECT github_issue_repo, github_issue_number FROM cc_tasks WHERE id = ?',
+    ).bind(taskId).first<{ github_issue_repo: string | null; github_issue_number: number | null }>();
+    if (task?.github_issue_repo && task.github_issue_number) {
+      await moveBoardItemLocal(c.env.DB, task.github_issue_repo, task.github_issue_number, 'in_progress');
+    }
+  } catch (error) {
+    console.warn(`[cc-tasks] ${taskId} started; board update failed:`, error instanceof Error ? error.message : String(error));
   }
 
   return c.json({ id: taskId, status: 'running' });
@@ -165,6 +197,23 @@ ccTasks.post('/api/cc-tasks/:id/complete', bodyLimit({ maxSize: CC_TASKS_BODY_LI
   }>();
 
   const status = body.status === 'completed' ? 'completed' : 'failed';
+
+  // Terminal states have no outgoing transitions: a completed, failed or
+  // cancelled task can't be completed again (#75). A pending task can still be
+  // completed, so a lost /start from the task runner doesn't make it re-run.
+  const before = await c.env.DB.prepare('SELECT status FROM cc_tasks WHERE id = ?')
+    .bind(taskId).first<{ status: string }>();
+  if (!before) return c.json({ error: 'Task not found' }, 404);
+  if (TERMINAL_STATES.includes(before.status)) {
+    // A task cancelled while it ran stays cancelled, but keeps the link to a PR
+    // the run opened, so the work isn't lost.
+    if (before.status === 'cancelled' && body.pr_url) {
+      await c.env.DB.prepare(
+        "UPDATE cc_tasks SET pr_url = ?, branch = COALESCE(?, branch) WHERE id = ? AND status = 'cancelled' AND pr_url IS NULL",
+      ).bind(body.pr_url, body.branch ?? null, taskId).run();
+    }
+    return c.json({ error: `Task is already ${before.status}` }, 409);
+  }
   const preflight = parseTaskPreflight(body.preflight ?? null);
   const preflightJson = preflight ? JSON.stringify(preflight) : null;
   const autopsy = status === 'failed'
@@ -209,12 +258,12 @@ ccTasks.post('/api/cc-tasks/:id/complete', bodyLimit({ maxSize: CC_TASKS_BODY_LI
     console.log(`[utility] task ${taskId.slice(0, 8)}: impact=${utility.impact} novelty=${utility.novelty} signals=${utility.signals.length}`);
   }
 
-  await c.env.DB.prepare(`
+  const finished = await c.env.DB.prepare(`
     UPDATE cc_tasks
     SET status = ?, result = ?, error = ?, exit_code = ?, pr_url = ?, branch = ?,
         preflight_json = COALESCE(?, preflight_json), failure_kind = ?, retryable = ?,
         autopsy_json = ?, utility_json = ?, completed_at = datetime('now')
-    WHERE id = ?
+    WHERE id = ? AND ${NOT_TERMINAL_SQL}
   `).bind(
     status,
     body.result ?? null,
@@ -229,6 +278,9 @@ ccTasks.post('/api/cc-tasks/:id/complete', bodyLimit({ maxSize: CC_TASKS_BODY_LI
     utilityJson,
     taskId,
   ).run();
+  if (!finished.meta.changes) {
+    return c.json({ error: 'Task reached a terminal state while completing' }, 409);
+  }
 
   // Update board item if linked to a GitHub issue
   const completedTask = await c.env.DB.prepare(

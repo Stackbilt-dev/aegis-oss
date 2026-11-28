@@ -4,6 +4,16 @@ import {
   ACTION_OUTCOMES, isValidEnum,
   type GoalStatus, type AuthorityLevel, type ActionType, type ActionOutcome,
 } from '../../schema-enums.js';
+import { GoalContract } from '../../contracts/goal.contract.js';
+import { enforceInvariants, sourceStates, sqlIn } from '../../contracts/enforce.js';
+
+// Status a caller asks for → the contract operation that produces it.
+const GOAL_STATUS_OPERATION: Record<GoalStatus, string> = {
+  active: 'resume',
+  paused: 'pause',
+  completed: 'complete',
+  failed: 'fail',
+};
 
 export interface AgentGoal {
   id: string;
@@ -66,17 +76,26 @@ export async function addGoal(
   return id;
 }
 
+/**
+ * Move a goal to `status` if the Goal contract allows it from the goal's
+ * current state (#75). Returns false, changing nothing, when the goal doesn't
+ * exist or the transition is not allowed -- e.g. pausing a completed goal,
+ * which used to clear its completed_at and revive it.
+ */
 export async function updateGoalStatus(
   db: D1Database,
   id: string,
   status: AgentGoal['status'],
-): Promise<void> {
-  const completedAt = status === 'completed' || status === 'failed'
-    ? "datetime('now')"
-    : 'NULL';
-  await db.prepare(
-    `UPDATE agent_goals SET status = ?, completed_at = ${completedAt} WHERE id = ?`
+): Promise<boolean> {
+  const operation = GOAL_STATUS_OPERATION[status];
+  if (!operation) throw new Error(`unknown goal status: ${String(status)}`);
+  const terminal = status === 'completed' || status === 'failed';
+  enforceInvariants(GoalContract, operation, { status, completedAt: terminal ? new Date().toISOString() : null });
+  const completedAt = terminal ? "datetime('now')" : 'NULL';
+  const result = await db.prepare(
+    `UPDATE agent_goals SET status = ?, completed_at = ${completedAt} WHERE id = ? AND ${sqlIn('status', sourceStates(GoalContract, operation))}`
   ).bind(status, id).run();
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 export async function touchGoal(db: D1Database, id: string, scheduleHours: number): Promise<void> {

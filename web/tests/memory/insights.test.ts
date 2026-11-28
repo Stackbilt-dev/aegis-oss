@@ -123,7 +123,7 @@ describe('publishInsight', () => {
     const db = createMockDb({
       firstResults: [null], // no hash match
       allResults: [{ results: [] }], // no topic entries for recordMemory
-      runResults: [{ success: true, meta: {} }], // INSERT
+      runResults: [{ success: true, meta: { changes: 1 } }], // INSERT
     });
     const result = await publishInsight(db, baseInsight({
       fact: 'When using dispatch.ts: always validate JSON before parsing to prevent runtime crashes',
@@ -135,7 +135,7 @@ describe('publishInsight', () => {
     const db = createMockDb({
       firstResults: [null], // no hash match gate
       allResults: [{ results: [] }], // no topic entries for recordMemory phase 2
-      runResults: [{ success: true, meta: {} }], // INSERT from recordMemory phase 3
+      runResults: [{ success: true, meta: { changes: 1 } }], // INSERT from recordMemory phase 3
     });
 
     const result = await publishInsight(db, baseInsight());
@@ -153,7 +153,7 @@ describe('publishInsight', () => {
 
     const db = createMockDb({
       firstResults: [null], // no hash match
-      runResults: [{ success: true, meta: {} }], // anchor INSERT
+      runResults: [{ success: true, meta: { changes: 1 } }], // anchor INSERT
     });
 
     const result = await publishInsight(db, baseInsight(), memBinding as any);
@@ -193,7 +193,7 @@ describe('validateInsight', () => {
   it('refutes immediately on confirmed=false', async () => {
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'candidate', validators: '[]', fact: 'test' }],
-      runResults: [{ success: true, meta: {} }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await validateInsight(db, 'abc123', 'img-forge', false);
@@ -201,10 +201,20 @@ describe('validateInsight', () => {
     expect(result.transitioned).toBe(true);
   });
 
+  it('a confirmation that loses a race with a refute does not write the stage back', async () => {
+    const db = createMockDb({
+      firstResults: [{ id: 1, validation_stage: 'candidate', validators: '[]', fact: 'test' }],
+      runResults: [{ success: true, meta: { changes: 0 } }],
+    });
+    const result = await validateInsight(db, 'abc123', 'img-forge', true);
+    expect(result).toEqual({ stage: 'candidate', transitioned: false });
+    expect(db._queries[1].sql).toContain('AND validation_stage = ?');
+  });
+
   it('promotes candidate→validated on first confirmation', async () => {
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'candidate', validators: '[]', fact: 'test' }],
-      runResults: [{ success: true, meta: {} }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await validateInsight(db, 'abc123', 'img-forge', true);
@@ -218,7 +228,7 @@ describe('validateInsight', () => {
     ]);
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'validated', validators: existingValidators, fact: 'test' }],
-      runResults: [{ success: true, meta: {} }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await validateInsight(db, 'abc123', 'img-forge', true);
@@ -229,7 +239,7 @@ describe('validateInsight', () => {
   it('stays validated with only 1 total confirmation', async () => {
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'validated', validators: '[]', fact: 'test' }],
-      runResults: [{ success: true, meta: {} }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await validateInsight(db, 'abc123', 'img-forge', true);
@@ -241,7 +251,7 @@ describe('validateInsight', () => {
   it('handles malformed validators JSON gracefully', async () => {
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'candidate', validators: 'not-json', fact: 'test' }],
-      runResults: [{ success: true, meta: {} }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await validateInsight(db, 'abc123', 'img-forge', true);
@@ -263,17 +273,34 @@ describe('promoteInsight', () => {
   it('allows validated→expert promotion', async () => {
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'validated' }],
-      runResults: [{ success: true, meta: {} }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await promoteInsight(db, 'abc123', 'expert');
     expect(result.success).toBe(true);
   });
 
+  it('refuses expert→canonical below 0.9 confidence (MemoryEntry contract, #75)', async () => {
+    const db = createMockDb({ firstResults: [{ id: 1, validation_stage: 'expert', confidence: 0.85 }] });
+    const result = await promoteInsight(db, 'abc123', 'canonical');
+    expect(result).toEqual({ success: false, reason: 'Canonical memory entries require confidence >= 0.9' });
+    expect(db._queries.some((q) => q.sql.startsWith('UPDATE'))).toBe(false);
+  });
+
+  it('refuses a promotion when the stage changed since it was read', async () => {
+    const db = createMockDb({
+      firstResults: [{ id: 1, validation_stage: 'validated' }],
+      runResults: [{ success: true, meta: { changes: 0 } }],
+    });
+    const result = await promoteInsight(db, 'abc123', 'expert');
+    expect(result.success).toBe(false);
+    expect(db._queries[1].sql).toContain('AND validation_stage = ?');
+  });
+
   it('allows expert→canonical promotion', async () => {
     const db = createMockDb({
-      firstResults: [{ id: 1, validation_stage: 'expert' }],
-      runResults: [{ success: true, meta: {} }],
+      firstResults: [{ id: 1, validation_stage: 'expert', confidence: 0.95 }],
+      runResults: [{ success: true, meta: { changes: 1 } }],
     });
 
     const result = await promoteInsight(db, 'abc123', 'canonical');

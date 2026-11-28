@@ -18,6 +18,8 @@
 // dismissed. Deferred = stays active for next session.
 
 import type { AgendaPriority, AgendaStatus } from '../../schema-enums.js';
+import { AgendaItemContract } from '../../contracts/agenda-item.contract.js';
+import { enforceInvariants, sourceStates, sqlIn } from '../../contracts/enforce.js';
 
 export interface AgendaItem {
   id: number;
@@ -125,9 +127,13 @@ export async function resolveAgendaItem(
   id: number,
   status: 'done' | 'dismissed',
 ): Promise<void> {
-  // Contract: resolve/dismiss are only valid from 'active'. Terminal states have no outgoing transitions.
+  // Contract (#75): resolve/dismiss are allowed only from the states the
+  // AgendaItem state machine lists ('active'); terminal states have no
+  // outgoing transitions. The item as written must satisfy the invariants.
+  const operation = status === 'done' ? 'resolve' : 'dismiss';
+  enforceInvariants(AgendaItemContract, operation, { status, resolvedAt: new Date().toISOString() });
   const result = await db.prepare(
-    "UPDATE agent_agenda SET status = ?, resolved_at = datetime('now') WHERE id = ? AND status = 'active'"
+    `UPDATE agent_agenda SET status = ?, resolved_at = datetime('now') WHERE id = ? AND ${sqlIn('status', sourceStates(AgendaItemContract, operation))}`
   ).bind(status, id).run();
   if (result.meta.changes === 0) {
     throw new Error(`Agenda item ${id} is not in 'active' state or does not exist`);

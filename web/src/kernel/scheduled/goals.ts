@@ -1,5 +1,5 @@
 import { createIntent, dispatch, type EdgeEnv } from '../dispatch.js';
-import { getActiveGoals, touchGoal, recordGoalAction, getGoalActions, downgradeGoalAuthority, type AgentGoal } from '../memory/index.js';
+import { getActiveGoals, touchGoal, recordGoalAction, getGoalActions, downgradeGoalAuthority, updateGoalStatus, type AgentGoal } from '../memory/index.js';
 
 // ─── Autonomous Goal Loop (#14, #28) ─────────────────────────
 
@@ -122,7 +122,7 @@ export async function runSingleGoal(env: EdgeEnv, goal: AgentGoal): Promise<void
     const deadlineMs = new Date(goalContext.deadline).getTime();
     if (!isNaN(deadlineMs) && Date.now() > deadlineMs) {
       console.log(`[goals] Goal "${goal.title}" past deadline (${goalContext.deadline}), marking completed`);
-      await env.db.prepare("UPDATE agent_goals SET status = 'completed', completed_at = datetime('now') WHERE id = ?").bind(goal.id).run();
+      await updateGoalStatus(env.db, goal.id, 'completed');
       return;
     }
   }

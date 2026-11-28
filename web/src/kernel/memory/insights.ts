@@ -1,6 +1,8 @@
 // Stub — full implementation not yet extracted to OSS
 
 import { recordMemory } from './index.js';
+import { MemoryEntryContract } from '../../contracts/memory-entry.contract.js';
+import { invariantViolations } from '../../contracts/enforce.js';
 
 export type InsightType = 'pattern' | 'heuristic' | 'procedure' | 'principle';
 
@@ -123,9 +125,17 @@ export async function validateInsight(
   }
 
   if (!confirmed) {
-    await db.prepare(
-      'UPDATE memory SET validation_stage = ?, validators = ? WHERE id = ?'
-    ).bind('refuted', JSON.stringify([...validators, { repo, confirmed, date: new Date().toISOString().slice(0, 10) }]), row.id).run();
+    // Contract (#75): canonical entries can't be refuted (they are superseded).
+    // Terminal stages already returned above; the invariant keeps that true if
+    // TERMINAL_STAGES ever changes.
+    if (invariantViolations(MemoryEntryContract, 'refute', { validationStage: row.validation_stage }).length > 0) {
+      return { stage: row.validation_stage, transitioned: false };
+    }
+    // Guarded on the stage read above, so a concurrent promotion isn't overwritten.
+    const refuted = await db.prepare(
+      'UPDATE memory SET validation_stage = ?, validators = ? WHERE id = ? AND validation_stage = ?'
+    ).bind('refuted', JSON.stringify([...validators, { repo, confirmed, date: new Date().toISOString().slice(0, 10) }]), row.id, row.validation_stage).run();
+    if (!refuted.meta?.changes) return { stage: row.validation_stage, transitioned: false };
     return { stage: 'refuted', transitioned: true };
   }
 
@@ -143,9 +153,11 @@ export async function validateInsight(
     transitioned = true;
   }
 
-  await db.prepare(
-    'UPDATE memory SET validation_stage = ?, validators = ? WHERE id = ?'
-  ).bind(newStage, JSON.stringify(validators), row.id).run();
+  // Guarded on the stage read above, so a concurrent refute isn't written back over.
+  const confirmedWrite = await db.prepare(
+    'UPDATE memory SET validation_stage = ?, validators = ? WHERE id = ? AND validation_stage = ?'
+  ).bind(newStage, JSON.stringify(validators), row.id, row.validation_stage).run();
+  if (!confirmedWrite.meta?.changes) return { stage: row.validation_stage, transitioned: false };
 
   return { stage: newStage, transitioned };
 }
@@ -158,8 +170,8 @@ export async function promoteInsight(
   targetStage: string,
 ): Promise<{ success: boolean; reason?: string }> {
   const row = await db.prepare(
-    'SELECT id, validation_stage FROM memory WHERE fact_hash = ?'
-  ).bind(factHash).first<{ id: number; validation_stage: string }>();
+    'SELECT id, validation_stage, confidence FROM memory WHERE fact_hash = ?'
+  ).bind(factHash).first<{ id: number; validation_stage: string; confidence: number | null }>();
 
   if (!row) {
     return { success: false, reason: 'Insight not found' };
@@ -176,9 +188,21 @@ export async function promoteInsight(
     return { success: false, reason: 'canonical promotion requires expert stage' };
   }
 
-  await db.prepare(
-    'UPDATE memory SET validation_stage = ? WHERE id = ?'
-  ).bind(targetStage, row.id).run();
+  // Contract (#75): a canonical entry needs confidence >= 0.9.
+  if (targetStage === 'canonical') {
+    const violations = invariantViolations(MemoryEntryContract, 'promoteToCanonical', {
+      validationStage: 'canonical', confidence: row.confidence ?? 0,
+    });
+    if (violations.length > 0) return { success: false, reason: violations.map((v) => v.message).join('; ') };
+  }
+
+  // Guarded on the stage read above, so a concurrent refute isn't overwritten.
+  const promoted = await db.prepare(
+    'UPDATE memory SET validation_stage = ? WHERE id = ? AND validation_stage = ?'
+  ).bind(targetStage, row.id, row.validation_stage).run();
+  if (!promoted.meta?.changes) {
+    return { success: false, reason: 'Insight changed stage concurrently; re-read and retry' };
+  }
 
   return { success: true };
 }
