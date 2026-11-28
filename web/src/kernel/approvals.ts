@@ -365,13 +365,16 @@ export async function requestApproval(db: D1Database, input: RequestApprovalInpu
   return { token, status: 'pending', expiresAt, agendaId, duplicate: false };
 }
 
+/** Start of the defer reason of every event parked for an approval. closeDeferredEvent matches the same text. */
+export const APPROVAL_DEFER_PREFIX = 'awaiting approval ';
+
 /** The runner outcome for the event that asked: park it until the decision. */
 export function approvalOutcome(request: Pick<RequestApprovalResult, 'token' | 'status'>): RunOutcome {
   // A retried run can ask again after the decision (or expiry) already
   // happened; its tool_result is on its way or delivered, so there is nothing
   // to wait for. Parking the event then would leave it deferred for good.
   if (request.status !== 'pending') return { status: 'done' };
-  return { status: 'deferred', reason: `awaiting approval ${request.token}` };
+  return { status: 'deferred', reason: `${APPROVAL_DEFER_PREFIX}${request.token}` };
 }
 
 // ─── Decide ──────────────────────────────────────────────────
@@ -668,10 +671,10 @@ type HandlerResult = void | null | RunOutcome | Record<string, RunOutcome>;
  *   handle: withApprovals({ db: (env) => env.DB, tools: { merge_pr: (input, ctx, env) => ... } },
  *     async (events, ctx, env) => { ... })
  */
-export function withApprovals<A extends unknown[]>(
+export function withApprovals<A extends unknown[], C extends RunContext = RunContext>(
   opts: { db: (...args: A) => D1Database; tools: ApprovedToolRegistry<A> },
-  inner: (events: AgentEvent[], ctx: RunContext, ...args: A) => Promise<HandlerResult>,
-): (events: AgentEvent[], ctx: RunContext, ...args: A) => Promise<HandlerResult> {
+  inner: (events: AgentEvent[], ctx: C, ...args: A) => Promise<HandlerResult>,
+): (events: AgentEvent[], ctx: C, ...args: A) => Promise<HandlerResult> {
   return async (events, ctx, ...args) => {
     const db = opts.db(...args);
     const outcomes: Record<string, RunOutcome> = {};

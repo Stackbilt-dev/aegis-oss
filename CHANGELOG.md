@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Added
+- **Outbox for the always-on run model (`@stackbilt/aegis-core/kernel/outbox`, #100 step 3).** Runs queue messages instead of sending them, and a dispatcher sends them.
+  - **Outcomes:** `withOutbox({ db }, handler)` adds `ctx.outbox.send()` and records one outcome per run in `agent_runs`: `send`, `silent` (the default) or `ask`. Messages and outcome commit together. A run that lost its claim queues nothing, and a re-run doesn't repeat messages an earlier run queued for the same event.
+  - **Dispatcher:** `dispatchOutbox` and `createOutboxDispatchTask` handle `sendAfter`, rate limits per principal and channel, quiet hours, digests of low-priority messages, and retries with backoff. A message that fails for good gets a `[MESSAGE FAILED]` agenda item. Delivery is at least once, with the same idempotency key on every attempt.
+  - **Senders (`./kernel/outbox-senders`):** email (Resend), webhook and chat. Each only delivers to recipients the operator configured.
+  - **Eval (`./kernel/outbox-eval`):** `evaluateOutbox` replays recorded events and reports sent, unnecessary and missed messages.
+  - **Types:** `withApprovals` now accepts a handler with an extended run context, so it can sit inside `withOutbox`.
+  - **Opt-in:** nothing is wired by default, and existing briefings and alerts still send directly.
+  - **Migration:** the new tables are in `schema.sql`; existing databases need `migrations/0008_agent_outbox.sql`. See [docs/agent-events.md#outbox](docs/agent-events.md#outbox).
 - **Deferred approvals for the always-on run model (`@stackbilt/aegis-core/kernel/approvals`, #100 step 2).** A run can ask the operator to approve one tool call. On approval, core runs that call, at most once and with exactly the stored input. The outcome comes back to the agent as a `tool_result` inbox event that a fresh run handles. The session doesn't resume mid-loop.
   - **API:** `requestApproval` and `approvalOutcome` park the asking event as `deferred`. `decideApproval` decides a token once; a reused, unknown or expired token is refused. `withApprovals({ db, tools }, handler)` runs approved calls. `expireApprovals` and `createApprovalExpiryTask` expire overdue requests.
   - **Operator surfaces:** `createApprovalRoutes({ notify })` (`./routes/approvals`) provides `GET /api/approvals` and `POST /api/approvals/:token/approve|deny`. `APPROVAL_OPERATOR_TOOLS` and `handleApprovalOperatorTool` are the MCP equivalents.
