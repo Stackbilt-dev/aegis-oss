@@ -8,7 +8,9 @@
 import { OutboxPermanentError, type OutboxSender } from './outbox.js';
 
 /** Other 4xx and unfollowed redirects won't change on a retry. */
-function assertDelivered(res: Response, what: string): void {
+async function assertDelivered(res: Response, what: string): Promise<void> {
+  // Only the status is used; an unread body would hold the connection open.
+  await res.body?.cancel().catch(() => undefined);
   if (res.ok) return;
   const message = `${what} returned HTTP ${res.status}`;
   const retryable = res.status >= 500 || res.status === 408 || res.status === 409 || res.status === 425 || res.status === 429;
@@ -36,7 +38,7 @@ export function createEmailSender(config: { apiKey: string; from: string; allowe
       body: JSON.stringify({ from: config.from, to: [to], subject: message.subject ?? 'Update', text: message.body }),
       signal,
     });
-    assertDelivered(res, 'email provider');
+    await assertDelivered(res, 'email provider');
   };
 }
 
@@ -54,16 +56,20 @@ export function createWebhookSender(config: {
   return async (message, { idempotencyKey, signal }) => {
     const endpoint = endpoints.get(message.recipient);
     if (!endpoint) throw new OutboxPermanentError('webhook recipient is not a configured endpoint');
+    // Headers ignores case, so these replace a configured "content-type" instead of joining it.
+    const headers = new Headers(endpoint.headers);
+    headers.set('Content-Type', 'application/json');
+    headers.set('Idempotency-Key', idempotencyKey);
     const res = await fetch(endpoint.url, {
       method: 'POST',
-      headers: { ...endpoint.headers, 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+      headers,
       body: JSON.stringify({
         id: message.id, principal: message.principal, subject: message.subject, body: message.body, priority: message.priority,
       }),
       redirect: 'manual',
       signal,
     });
-    assertDelivered(res, 'webhook');
+    await assertDelivered(res, 'webhook');
   };
 }
 

@@ -212,7 +212,7 @@ createOutboxDispatchTask({ channels: (env) => ({
 
 ### Queueing
 - `ctx.outbox.send()` checks the message and holds it in memory. When the handler returns, the messages and the run's outcome commit in one `db.batch()`. If that fails, the runner retries the whole batch of events, so make the handler's other side effects idempotent.
-- Each message answers one event (`eventId`, optional when the run has only one). It is queued only if all of these hold:
+- Each message answers one event, so `eventId` is always required. It is queued only if all of these hold:
   - the event's outcome isn't `retry`;
   - the run still holds the event's claim;
   - no earlier run queued messages for that event. So a re-run after a crash can't repeat them, even if it words them differently.
@@ -225,22 +225,22 @@ Each run that reaches the end of the wrapper gets one `agent_runs` row (read it 
 
 | Outcome | When |
 |---|---|
-| `ask` | an event was parked for an [approval](#approvals). Messages from the same run are still queued. |
+| `ask` | the handler returned a deferral for an [approval](#approvals) on an event the run still held. Messages from the same run are still queued. |
 | `send` | otherwise, at least one message was queued |
-| `silent` | otherwise, including when the handler threw (`error` is set) |
+| `silent` | otherwise, including when the handler threw or the commit failed (`error` is set) |
 
 - `requested` is how many messages the handler asked for, and `messages` is how many were queued.
-- A run the platform kills, or one whose database write fails, can end without a row. Its events are re-run under a new run ID.
+- A run the platform kills can end without a row. So can a run whose commit fails, if recording the error fails too. Its events are re-run under a new run ID.
 
 ### Dispatching
 `dispatchOutbox(db, { channels })` sends what's due, high priority first. It takes one message per principal and channel in turn.
 - **`sendAfter`:** a message is never sent before its `sendAfter`.
 - **Rate limit:** at most `max` attempts per principal and channel in any rolling `windowMs` (default 10 per hour, window at most 24 h). Retries and high-priority messages count. The limit is checked in the same statement that claims the message, so concurrent dispatchers can't exceed it.
 - **Quiet hours:** only `high` messages go out. The rest wait.
-- **Digests** (`digest: true`): two or more due `low` messages to the same recipient become one `normal` message, 20 at most. The originals become `folded` and point to it through `digest_id`. Messages that have already been tried aren't folded.
+- **Digests** (`digest: true`): two or more due `low` messages to the same recipient become one `normal` message, 20 at most. The originals become `folded` and point to it through `digest_id`. Messages that have already been tried aren't folded. Nothing is folded while the rate limit is reached, or while that recipient's last digest is still unsent.
 - **Failures:** a failed attempt is retried after 1, 2, 4… minutes, up to 1 h apart (5 attempts by default). When attempts run out, or the sender throws `OutboxPermanentError`, the message becomes `failed`. In the same batch, it gets a high-priority `[MESSAGE FAILED]` agenda item. The agenda reaches prompts, so that item leaves out the recipient, the body and the error; the error is on the outbox row.
 - **Unconfigured channels:** their messages stay `pending` and are reported in `unroutable`. `createOutboxDispatchTask` throws for those, for final failures and for database errors, so they show in `task_runs`.
-- **Time limits:** each send gets `sendTimeoutMs` (default 30 s, at most 2 min). No new send starts after `maxDurationMs` (default 60 s).
+- **Time limits:** each send gets `sendTimeoutMs` (default 30 s, at most 2 min). No new send starts after `maxDurationMs` (default 60 s). Each send also makes about four D1 calls, so keep `limit` (default 50) within your plan's per-invocation limits: hitting one between a send and saving its result can cause a resend.
 
 **Delivery is at least once.** If a dispatcher dies, a send times out, or recording the result fails, a message that was delivered can be sent again. Every attempt uses the same `idempotencyKey`, the message ID, so pass it to the provider. If the last attempt is interrupted, the message fails with "delivery unknown".
 
@@ -255,12 +255,13 @@ The agent chooses each message's recipient, so a sender must never deliver to an
 | `createWebhookSender` | an endpoint name, never a URL | `endpoints` (https only, redirects not followed) |
 | `createChatSender` | a conversation ID | conversations whose `user_id` is the principal (or what `userId` maps it to) |
 
+- The email and webhook limits belong to the sender, not the principal. Principals that share a channel can reach the same recipients; give them separate channels if they shouldn't.
 - Network errors, timeouts, 408, 409, 425, 429 and 5xx are retried. Any other HTTP error is permanent.
 - Resend remembered idempotency keys for 24 h when this was written. A retry later than that can deliver twice.
 - The chat sender stores the message but doesn't push it to connected clients.
 
 ### Eval
-`evaluateOutbox(handler, cases, ...args)` (`kernel/outbox-eval`) replays recorded events through your handler and reports messages sent, unnecessary messages and missed messages. It uses the same rules as `withOutbox`, but queues and sends nothing. Your handler still runs, so give it stub tools. Each case is one run's events plus the messages it should send; an empty `expect` means it should stay silent. For an example, see `web/tests/fixtures/outbox-replay.json`.
+`evaluateOutbox(handler, cases, ...args)` (`kernel/outbox-eval`) replays recorded events through your handler and reports messages sent, unnecessary messages and missed messages. It applies the same message validation and `retry` filtering as `withOutbox`, but not the claim or earlier-run checks. It queues and sends nothing. Your handler still runs, so give it stub tools. Each case is one run's events plus the messages it should send; an empty `expect` means it should stay silent. For an example, see `web/tests/fixtures/outbox-replay.json`.
 
 Nothing in core queues or sends through the outbox until you wire it in. Existing databases need `migrations/0008_agent_outbox.sql`.
 

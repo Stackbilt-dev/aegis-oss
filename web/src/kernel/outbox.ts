@@ -65,8 +65,11 @@ export interface AgentRun {
 }
 
 export interface SendInput {
-  /** The event this message answers. Optional only when the run has a single event. */
-  eventId?: string;
+  /**
+   * The event this message answers. Always required: withApprovals gives the
+   * handler only part of the batch, so "the only event" would be ambiguous.
+   */
+  eventId: string;
   channel: string;
   recipient: string;
   subject?: string;
@@ -127,8 +130,8 @@ function text(value: unknown, field: string, max: number): string {
 }
 
 function validateMessage(events: AgentEvent[], input: SendInput): BufferedMessage {
-  const eventId = input.eventId ?? (events.length === 1 ? events[0].id : undefined);
-  if (eventId === undefined) throw new Error('outbox: eventId is required when a run has several events');
+  const { eventId } = input;
+  if (typeof eventId !== 'string' || !eventId) throw new Error('outbox: eventId is required');
   if (!events.some((e) => e.id === eventId)) throw new Error('outbox: eventId is not in this run');
   const channel = text(input.channel, 'channel', 64);
   if (!CHANNEL_PATTERN.test(channel)) throw new Error(`outbox: channel must match ${CHANNEL_PATTERN.source}`);
@@ -162,7 +165,7 @@ function validateMessage(events: AgentEvent[], input: SendInput): BufferedMessag
  */
 export async function collectRun<A extends unknown[]>(
   handler: OutboxHandler<A>, events: AgentEvent[], ctx: RunContext, args: A,
-): Promise<{ outcomes: Map<string, RunOutcome>; messages: BufferedMessage[]; requested: number; asked: boolean }> {
+): Promise<{ outcomes: Map<string, RunOutcome>; messages: BufferedMessage[]; requested: number; askedEventIds: string[] }> {
   const buffer: BufferedMessage[] = [];
   let open = true;
   const outbox: RunOutbox = {
@@ -184,7 +187,7 @@ export async function collectRun<A extends unknown[]>(
     outcomes,
     messages: buffer.filter((m) => outcomes.get(m.eventId)?.status !== 'retry'),
     requested: buffer.length,
-    asked: [...outcomes.values()].some((o) => o.status === 'deferred' && o.reason.startsWith(APPROVAL_DEFER_PREFIX)),
+    askedEventIds: [...outcomes].flatMap(([id, o]) => (o.status === 'deferred' && o.reason.startsWith(APPROVAL_DEFER_PREFIX) ? [id] : [])),
   };
 }
 
@@ -203,15 +206,21 @@ export function withOutbox<A extends unknown[]>(
   return async (events, ctx, ...args) => {
     const db = opts.db(...args);
     const principal = normalizePrincipal(ctx.principal);
+    // Best effort: a failed record must not replace the original error. If a
+    // commit succeeded but its response was lost, its row is kept.
+    const recordError = async (error: unknown, requested: number) => {
+      try {
+        await db.prepare(
+          `INSERT INTO agent_runs (run_id, principal, outcome, events, requested, messages, error, created_at)
+           VALUES (?, ?, 'silent', ?, ?, 0, ?, ?) ON CONFLICT (run_id) DO NOTHING`,
+        ).bind(ctx.runId, principal, events.length, requested, errorText(error), new Date().toISOString()).run();
+      } catch { /* the original error matters more */ }
+    };
     let run: Awaited<ReturnType<typeof collectRun>>;
     try {
       run = await collectRun(inner, events, ctx, args);
     } catch (error) {
-      // Best effort: a failed record must not replace the handler's error.
-      await db.prepare(
-        `INSERT INTO agent_runs (run_id, principal, outcome, events, requested, messages, error, created_at)
-         VALUES (?, ?, 'silent', ?, 0, 0, ?, ?) ON CONFLICT (run_id) DO NOTHING`,
-      ).bind(ctx.runId, principal, events.length, errorText(error), new Date().toISOString()).run().catch(() => undefined);
+      await recordError(error, 0);
       throw error;
     }
 
@@ -231,14 +240,23 @@ export function withOutbox<A extends unknown[]>(
     // Counted in SQL, after the guarded inserts, so it records what was really queued.
     const record = db.prepare(
       `INSERT INTO agent_runs (run_id, principal, outcome, events, requested, messages, created_at)
-       SELECT ?, ?, CASE WHEN ? = 1 THEN 'ask' WHEN n > 0 THEN 'send' ELSE 'silent' END, ?, ?, n, ?
+       SELECT ?, ?, CASE
+                WHEN EXISTS (SELECT 1 FROM agent_events WHERE principal = ? AND status = 'claimed' AND claim_id = ?
+                               AND id IN (SELECT value FROM json_each(?))) THEN 'ask'
+                WHEN n > 0 THEN 'send' ELSE 'silent' END, ?, ?, n, ?
          FROM (SELECT COUNT(*) AS n FROM agent_outbox WHERE principal = ? AND run_id = ?
                  AND event_id IN (SELECT value FROM json_each(?)))`,
     ).bind(
-      ctx.runId, principal, run.asked ? 1 : 0, events.length, run.requested, now,
+      ctx.runId, principal, principal, events[0]?.claimId ?? null, JSON.stringify(run.askedEventIds),
+      events.length, run.requested, now,
       principal, ctx.runId, JSON.stringify(events.map((e) => e.id)),
     );
-    await db.batch([...inserts, record]);
+    try {
+      await db.batch([...inserts, record]);
+    } catch (error) {
+      await recordError(error, run.requested);
+      throw error;
+    }
     return Object.fromEntries(run.outcomes);
   };
 }
@@ -299,7 +317,7 @@ export interface OutboxChannel {
 
 export interface DispatchOptions {
   channels: Record<string, OutboxChannel>;
-  /** Max send attempts per call, 1–500. Default 50. */
+  /** Max send attempts per call, 1–500. Default 50. Each makes about four D1 calls plus the send; stay under your plan's per-invocation limits. */
   limit?: number;
   /** Don't start another send after this. Default 60 s. */
   maxDurationMs?: number;
@@ -365,8 +383,21 @@ export function inQuietHours(quiet: NonNullable<OutboxChannel['quietHours']>, at
     : hour >= quiet.start || hour < quiet.end;
 }
 
-/** Fold ready low-priority messages into one normal-priority digest per recipient. Returns how many were folded. */
-async function foldDigests(db: D1Database, principal: string, channel: string, now: string): Promise<number> {
+/**
+ * Fold ready low-priority messages into one normal-priority digest per
+ * recipient. Does nothing while the rate limit is reached, or while the
+ * recipient's last digest is still unsent, so digests don't pile up.
+ * Returns how many messages were folded.
+ */
+async function foldDigests(
+  db: D1Database, principal: string, channel: string, config: OutboxChannel, at: Date,
+): Promise<number> {
+  const now = at.toISOString();
+  const { max, windowMs } = config.rateLimit ?? DEFAULT_RATE_LIMIT;
+  const used = await db.prepare(
+    'SELECT COUNT(*) AS n FROM agent_outbox_attempts WHERE principal = ? AND channel = ? AND attempted_at > ?',
+  ).bind(principal, channel, new Date(at.getTime() - windowMs).toISOString()).first<{ n: number }>();
+  if (Number(used?.n ?? 0) >= Math.floor(max)) return 0;
   const ready = `principal = ? AND channel = ? AND status = 'pending' AND priority = 'low' AND attempts = 0 AND send_after <= ?`;
   const { results } = await db.prepare(
     `SELECT recipient FROM agent_outbox WHERE ${ready} GROUP BY recipient HAVING COUNT(*) >= 2`,
@@ -375,12 +406,24 @@ async function foldDigests(db: D1Database, principal: string, channel: string, n
   for (const { recipient } of results ?? []) {
     const digestId = crypto.randomUUID();
     // Both or neither. The digest's text is built from the rows this batch
-    // marked, so a concurrent fold can't put a message in two digests.
+    // marked, so a concurrent fold can't put a message in two digests. Both
+    // conditions are checked again here, since another fold may have just run.
     const [marked] = await db.batch([
       db.prepare(
         `UPDATE agent_outbox SET status = 'folded', digest_id = ?, updated_at = ?
-          WHERE id IN (SELECT id FROM agent_outbox WHERE ${ready} AND recipient = ? ORDER BY send_after, id LIMIT ${MAX_DIGEST_PARTS})`,
-      ).bind(digestId, now, principal, channel, now, recipient),
+          WHERE id IN (
+                  SELECT id FROM agent_outbox
+                   WHERE ${ready} AND recipient = ?
+                     AND (SELECT COUNT(*) FROM agent_outbox WHERE ${ready} AND recipient = ?) >= 2
+                     AND NOT EXISTS (
+                           SELECT 1 FROM agent_outbox d
+                            WHERE d.principal = ? AND d.channel = ? AND d.recipient = ? AND d.status IN ('pending', 'sending')
+                              AND EXISTS (SELECT 1 FROM agent_outbox part WHERE part.digest_id = d.id))
+                   ORDER BY send_after, id LIMIT ${MAX_DIGEST_PARTS})`,
+      ).bind(
+        digestId, now, principal, channel, now, recipient, principal, channel, now, recipient,
+        principal, channel, recipient,
+      ),
       db.prepare(
         `INSERT INTO agent_outbox (id, principal, channel, recipient, subject, body, priority, max_attempts, send_after, created_at, updated_at)
          SELECT ?, ?, ?, ?, COUNT(*) || ' updates', group_concat(part, char(10) || char(10) || '---' || char(10) || char(10)),
@@ -523,7 +566,7 @@ export async function dispatchOutbox(db: D1Database, options: DispatchOptions): 
     queues.push({ principal, channel, config });
     if (config.digest && !(config.quietHours && inQuietHours(config.quietHours, clock()))) {
       try {
-        summary.folded += await foldDigests(db, principal, channel, start);
+        summary.folded += await foldDigests(db, principal, channel, config, clock());
       } catch (error) {
         summary.errors.push(`digest ${principal}/${channel}: ${errorText(error)}`);
       }

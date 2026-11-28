@@ -29,7 +29,8 @@ const HOUR = 60 * MIN;
 const count = (db: DB, table: string) => (db.raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
 const agenda = (db: DB) => db.raw.prepare('SELECT item, context, priority FROM agent_agenda').all() as Array<Record<string, string>>;
 const ctxFor = (runId: string): RunContext => ({ principal: 'operator', runId, signal: new AbortController().signal, renew: async () => 1 });
-const msg = (over: Partial<SendInput> = {}): SendInput => ({ channel: 'email', recipient: 'a@example.com', body: 'hi', ...over });
+/** A message for `event` (or the event id in `over`). */
+const msg = (event: Pick<AgentEvent, 'id'> | null, over: Partial<SendInput> = {}): SendInput => ({ eventId: event?.id ?? '', channel: 'email', recipient: 'a@example.com', body: 'hi', ...over });
 
 let seq = 0;
 /** Insert a queued message directly. */
@@ -77,7 +78,7 @@ describe('each run records one outcome', () => {
 
   it('send, with the messages tied to the run and event', async () => {
     const db = createSqliteD1(SCHEMA);
-    const summary = await run(db, async (_e, ctx) => { ctx.outbox.send(msg({ subject: 'S' })); ctx.outbox.send(msg({ body: 'two' })); });
+    const summary = await run(db, async ([e], ctx) => { ctx.outbox.send(msg(e, { subject: 'S' })); ctx.outbox.send(msg(e, { body: 'two' })); });
     expect(await listRuns(db)).toMatchObject([{ run_id: summary.runId, outcome: 'send', messages: 2 }]);
     const rows = await listOutbox(db, { status: 'pending' });
     expect(rows.map((r) => r.body).sort()).toEqual(['hi', 'two']);
@@ -90,8 +91,8 @@ describe('each run records one outcome', () => {
     const handler = withOutbox({ db: () => db }, withApprovals({ db: () => db, tools: { merge } },
       async (events, ctx: OutboxRunContext) => {
         const event = events[0];
-        if (event.kind === 'tool_result') { ctx.outbox.send(msg({ body: 'merged it' })); return { status: 'done' }; }
-        ctx.outbox.send(msg({ body: 'asking' }));
+        if (event.kind === 'tool_result') { ctx.outbox.send(msg(event, { body: 'merged it' })); return { status: 'done' }; }
+        ctx.outbox.send(msg(event, { body: 'asking' }));
         return approvalOutcome(await requestApproval(db, {
           eventId: event.id, principal: ctx.principal, runId: ctx.runId, tool: { name: 'merge', input: {} }, summary: 'Merge',
         }));
@@ -113,7 +114,7 @@ describe('each run records one outcome', () => {
 
   it('a handler that throws queues nothing, records silent with the error, and is retried', async () => {
     const db = createSqliteD1(SCHEMA);
-    const summary = await run(db, async (_e, ctx) => { ctx.outbox.send(msg()); throw new Error('boom'); });
+    const summary = await run(db, async ([e], ctx) => { ctx.outbox.send(msg(e)); throw new Error('boom'); });
     expect(summary).toMatchObject({ retried: 1, error: 'boom' });
     expect(await listRuns(db)).toMatchObject([{ outcome: 'silent', messages: 0, error: 'boom' }]);
     expect(count(db, 'agent_outbox')).toBe(0);
@@ -122,7 +123,7 @@ describe('each run records one outcome', () => {
   it('drops messages for events that will be retried and keeps the rest', async () => {
     const db = createSqliteD1(SCHEMA);
     const summary = await run(db, async (events, ctx) => {
-      for (const e of events) ctx.outbox.send(msg({ eventId: e.id, body: e.id }));
+      for (const e of events) ctx.outbox.send(msg(e, { body: e.id }));
       return { [events[0].id]: { status: 'retry', error: 'later' }, [events[1].id]: { status: 'failed', error: 'no' } }; // the third is missing
     }, 3);
     expect(summary).toMatchObject({ retried: 2, failed: 1 });
@@ -134,8 +135,56 @@ describe('each run records one outcome', () => {
   it('a commit failure retries the batch and leaves nothing behind', async () => {
     const db = createSqliteD1(SCHEMA);
     vi.spyOn(db, 'batch').mockRejectedValueOnce(new Error('D1 down'));
-    expect(await run(db, async (_e, ctx) => { ctx.outbox.send(msg()); })).toMatchObject({ retried: 1, error: 'D1 down' });
+    expect(await run(db, async ([e], ctx) => { ctx.outbox.send(msg(e)); })).toMatchObject({ retried: 1, error: 'D1 down' });
     expect(count(db, 'agent_outbox')).toBe(0);
+    expect(await listRuns(db)).toMatchObject([{ outcome: 'silent', requested: 1, messages: 0, error: 'D1 down' }]);
+  });
+
+  it('keeps the committed row when only the commit response was lost', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const batch = db.batch.bind(db);
+    vi.spyOn(db, 'batch').mockImplementationOnce(async (statements) => { await batch(statements); throw new Error('lost'); });
+    expect(await run(db, async ([e], ctx) => { ctx.outbox.send(msg(e)); })).toMatchObject({ retried: 1 });
+    expect(await listRuns(db)).toMatchObject([{ outcome: 'send', messages: 1, error: null }]);
+  });
+
+  it('records ask only while the run still holds the asking event', async () => {
+    const db = createSqliteD1(SCHEMA);
+    await enqueueEvent(db, { source: 's', kind: 'k' });
+    const stale = await claimBatch(db);
+    db.raw.exec("UPDATE agent_events SET lease_until = '2000-01-01T00:00:00.000Z'");
+    const fresh = await claimBatch(db);
+    const handler = withOutbox({ db: () => db }, async () => approvalOutcome({ token: 't', status: 'pending' }));
+    await handler(stale.events, ctxFor('stale'));
+    await handler(fresh.events, ctxFor('fresh'));
+    const outcomes = Object.fromEntries((await listRuns(db)).map((r) => [r.run_id, r.outcome]));
+    expect(outcomes).toEqual({ stale: 'silent', fresh: 'ask' });
+  });
+
+  it('a batch mixing an approval with another event handles both in one run', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const merge = vi.fn(async () => 'merged');
+    const seen: string[][] = [];
+    const handler = withOutbox({ db: () => db }, withApprovals({ db: () => db, tools: { merge } },
+      async (events, ctx: OutboxRunContext) => {
+        seen.push(events.map((e) => e.kind));
+        if (events[0].kind === 'ask') {
+          return approvalOutcome(await requestApproval(db, {
+            eventId: events[0].id, principal: ctx.principal, runId: ctx.runId, tool: { name: 'merge', input: {} }, summary: 'Merge',
+          }));
+        }
+        for (const e of events) ctx.outbox.send(msg(e, { body: e.kind }));
+        return { status: 'done' };
+      }));
+    await enqueueEvent(db, { source: 's', kind: 'ask' });
+    await drainOnce(db, handler);
+    await decideApproval(db, (await listApprovals(db))[0].token, { decision: 'approve' });
+    const { id } = await enqueueEvent(db, { source: 'chat', kind: 'user_message' });
+
+    expect(await drainOnce(db, handler)).toMatchObject({ claimed: 2, done: 2, retried: 0 });
+    expect(seen[1]).toEqual(['user_message']); // one event for the handler, two in the batch
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(await listOutbox(db)).toMatchObject([{ event_id: id, body: 'user_message' }]);
   });
 });
 
@@ -143,9 +192,9 @@ describe('queueing is fenced and not repeated', () => {
   it('a re-run after a commit whose settle was lost queues nothing more', async () => {
     const db = createSqliteD1(SCHEMA);
     await enqueueEvent(db, { source: 's', kind: 'k' });
-    const handler = withOutbox({ db: () => db }, async (_e: AgentEvent[], ctx: OutboxRunContext) => {
-      ctx.outbox.send(msg({ body: `from ${ctx.runId}` }));
-      ctx.outbox.send(msg({ body: 'second', recipient: `${ctx.runId}@example.com` }));
+    const handler = withOutbox({ db: () => db }, async ([e]: AgentEvent[], ctx: OutboxRunContext) => {
+      ctx.outbox.send(msg(e, { body: `from ${ctx.runId}` }));
+      ctx.outbox.send(msg(e, { body: 'second', recipient: `${ctx.runId}@example.com` }));
     });
     const first = await claimBatch(db);
     await handler(first.events, ctxFor('r1')); // dies here, before settling
@@ -160,7 +209,7 @@ describe('queueing is fenced and not repeated', () => {
   it('a run that lost its claim queues nothing; the run that took over does', async () => {
     const db = createSqliteD1(SCHEMA);
     await enqueueEvent(db, { source: 's', kind: 'k' });
-    const handler = withOutbox({ db: () => db }, async (_e: AgentEvent[], ctx: OutboxRunContext) => { ctx.outbox.send(msg()); });
+    const handler = withOutbox({ db: () => db }, async ([e]: AgentEvent[], ctx: OutboxRunContext) => { ctx.outbox.send(msg(e)); });
     const stale = await claimBatch(db);
     db.raw.exec("UPDATE agent_events SET lease_until = '2000-01-01T00:00:00.000Z'");
     const fresh = await claimBatch(db);
@@ -173,24 +222,20 @@ describe('queueing is fenced and not repeated', () => {
   it('validates messages, and refuses one sent after the run ended', async () => {
     const db = createSqliteD1(SCHEMA);
     const bad: Array<[Partial<SendInput>, RegExp]> = [
-      [{ eventId: 'nope' }, /not in this run/], [{ channel: 'a b' }, /channel/], [{ recipient: ' ' }, /recipient/],
+      [{ eventId: undefined }, /eventId is required/], [{ eventId: 'nope' }, /not in this run/], [{ channel: 'a b' }, /channel/], [{ recipient: ' ' }, /recipient/],
       [{ body: '' }, /body is required/], [{ body: 'é'.repeat(MAX_OUTBOX_BODY_BYTES / 2 + 1) }, /body exceeds/],
       [{ priority: 'urgent' as never }, /priority/], [{ sendAfter: new Date(NaN) }, /sendAfter/],
       [{ sendAfter: new Date(Date.UTC(10000, 0, 1)) }, /sendAfter/], [{ maxAttempts: 0 }, /maxAttempts/], [{ maxAttempts: 1.5 }, /maxAttempts/],
     ];
     let leaked: OutboxRunContext | undefined;
-    await run(db, async (_e, ctx) => {
-      for (const [over, error] of bad) expect(() => ctx.outbox.send(msg(over))).toThrow(error);
-      for (let i = 0; i < MAX_MESSAGES_PER_RUN; i++) ctx.outbox.send(msg());
-      expect(() => ctx.outbox.send(msg())).toThrow(/at most/);
+    await run(db, async ([e], ctx) => {
+      for (const [over, error] of bad) expect(() => ctx.outbox.send(msg(e, over))).toThrow(error);
+      for (let i = 0; i < MAX_MESSAGES_PER_RUN; i++) ctx.outbox.send(msg(e));
+      expect(() => ctx.outbox.send(msg(e))).toThrow(/at most/);
       leaked = ctx;
     });
     expect(await listRuns(db)).toMatchObject([{ outcome: 'send', messages: MAX_MESSAGES_PER_RUN }]);
-    expect(() => leaked!.outbox.send(msg())).toThrow(/already ended/);
-
-    const multi = createSqliteD1(SCHEMA);
-    const summary = await run(multi, async (_e, ctx) => { ctx.outbox.send(msg()); }, 2);
-    expect(summary.error).toMatch(/eventId is required/);
+    expect(() => leaked!.outbox.send(msg(null))).toThrow(/already ended/);
   });
 });
 
@@ -259,6 +304,21 @@ describe('dispatch', () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it('doubles the retry delay, up to one hour', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const id = put(db, { max_attempts: 20 });
+    const channels = email(async () => { throw new Error('503'); });
+    let now = T0.getTime();
+    const delays: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      await dispatchOutbox(db, { channels, now: new Date(now) });
+      const next = Date.parse(get(db, id).send_after);
+      delays.push((next - now) / MIN);
+      now = next;
+    }
+    expect(delays).toEqual([1, 2, 4, 8, 16, 32, 60, 60]);
+  });
+
   it('fails at once on a permanent error', async () => {
     const db = createSqliteD1(SCHEMA);
     put(db);
@@ -288,6 +348,17 @@ describe('dispatch', () => {
     expect(await dispatchOutbox(db, { channels: email(steal), now: T0 })).toMatchObject({ lost: 1, failed: 0 });
     expect(get(db, id)).toMatchObject({ status: 'sending', claim_id: 'other' });
     expect(agenda(db)).toHaveLength(0);
+  });
+
+  it.each([['success', false], ['retry', true]])('a late %s from a lost claim changes nothing', async (_name, fails) => {
+    const db = createSqliteD1(SCHEMA);
+    const id = put(db);
+    const send = async () => {
+      db.raw.exec("UPDATE agent_outbox SET claim_id = 'other'");
+      if (fails) throw new Error('late');
+    };
+    expect(await dispatchOutbox(db, { channels: email(send), now: T0 })).toMatchObject({ lost: 1, sent: 0, retried: 0 });
+    expect(get(db, id)).toMatchObject({ status: 'sending', claim_id: 'other', sent_at: null, error: null });
   });
 
   it('times out a hanging send, aborts it and retries', async () => {
@@ -325,6 +396,7 @@ describe('dispatch', () => {
     const a = put(db, { priority: 'low', subject: 'First', body: 'one' });
     const b = put(db, { priority: 'low', body: 'two', send_after: later(1).toISOString() });
     const alone = put(db, { priority: 'low', recipient: 'b@example.com' });
+    const future = put(db, { priority: 'low', send_after: later(2).toISOString() });
     const sent: OutboxMessage[] = [];
     const summary = await dispatchOutbox(db, { channels: email(async (m) => { sent.push(m); }, { digest: true }), now: later(1) });
     expect(summary).toMatchObject({ sent: 2, folded: 2 });
@@ -332,6 +404,31 @@ describe('dispatch', () => {
     expect(digest).toMatchObject({ subject: '2 updates', body: 'First\none\n\n---\n\ntwo', run_id: null });
     for (const id of [a, b]) expect(get(db, id)).toMatchObject({ status: 'folded', digest_id: digest.id });
     expect(get(db, alone).status).toBe('sent');
+    expect(get(db, future)).toMatchObject({ status: 'pending', digest_id: null });
+  });
+
+  it('does not fold messages that were already tried', async () => {
+    const db = createSqliteD1(SCHEMA);
+    put(db, { priority: 'low', attempts: 1 }); put(db, { priority: 'low', attempts: 1 });
+    expect(await dispatchOutbox(db, { channels: email(async () => undefined, { digest: true }), now: T0 })).toMatchObject({ sent: 2, folded: 0 });
+  });
+
+  it('does not pile up digests: none at the rate limit, and one unsent per recipient', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const pair = () => { put(db, { priority: 'low' }); put(db, { priority: 'low' }); };
+    const unsentDigests = () => (db.raw.prepare("SELECT COUNT(*) AS n FROM agent_outbox WHERE run_id IS NULL AND body LIKE '%---%' AND status = 'pending'").get() as { n: number }).n;
+    const limited = email(async () => undefined, { digest: true, rateLimit: { max: 1, windowMs: HOUR } });
+    for (let i = 0; i < 5; i++) { pair(); await dispatchOutbox(db, { channels: limited, now: later(i * MIN) }); }
+    expect(unsentDigests()).toBe(0);
+    // The eight that waited become one digest once there is room again.
+    expect(await dispatchOutbox(db, { channels: limited, now: later(HOUR) })).toMatchObject({ sent: 1, folded: 8 });
+
+    const down = email(async () => { throw new Error('503'); }, { digest: true });
+    pair();
+    expect(await dispatchOutbox(db, { channels: down, now: later(3 * HOUR), limit: 1 })).toMatchObject({ folded: 2, retried: 1 });
+    pair();
+    expect(await dispatchOutbox(db, { channels: down, now: later(3 * HOUR), limit: 1 })).toMatchObject({ folded: 0 });
+    expect(unsentDigests()).toBe(1);
   });
 
   it('one busy queue does not starve another', async () => {
@@ -402,6 +499,11 @@ describe('senders', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     await expect(send(message({ recipient: 'ops' }), sendCtx)).rejects.toBeInstanceOf(OutboxPermanentError);
     expect(fetchMock.mock.calls[0]).toMatchObject(['https://hooks.example.com/x', { redirect: 'manual' }]);
+    const replaced = stub(200);
+    await createWebhookSender({ endpoints: { ops: { url: 'https://hooks.example.com/x', headers: { 'content-type': 'text/plain', 'x-key': 'v' } } } })(
+      message({ recipient: 'ops' }), sendCtx);
+    const headers = new Headers(replaced.mock.calls[0][1].headers);
+    expect([headers.get('content-type'), headers.get('x-key'), headers.get('idempotency-key')]).toEqual(['application/json', 'v', 'm1']);
     expect(() => createWebhookSender({ endpoints: { ops: { url: 'http://x.example.com' } } })).toThrow(/https/);
   });
 
@@ -423,8 +525,8 @@ describe('eval', () => {
   const good: OutboxHandler<[]> = async (events, ctx) => {
     for (const e of events) {
       const p = e.payload as { conclusion?: string; job?: string };
-      if (p.conclusion === 'failure') ctx.outbox.send(msg({ eventId: e.id, body: `${p.job} failed` }));
-      if (e.kind === 'user_message') ctx.outbox.send(msg({ eventId: e.id, channel: 'chat', recipient: 'c1' }));
+      if (p.conclusion === 'failure') ctx.outbox.send(msg(e, { body: `${p.job} failed` }));
+      if (e.kind === 'user_message') ctx.outbox.send(msg(e, { channel: 'chat', recipient: 'c1' }));
     }
   };
 
@@ -433,7 +535,7 @@ describe('eval', () => {
   });
 
   it('counts unnecessary and missed messages, retried events and throws', async () => {
-    const noisy: OutboxHandler<[]> = async (events, ctx) => { for (const e of events) ctx.outbox.send(msg({ eventId: e.id, body: 'fyi' })); };
+    const noisy: OutboxHandler<[]> = async (events, ctx) => { for (const e of events) ctx.outbox.send(msg(e, { body: 'fyi' })); };
     expect(await evaluateOutbox(noisy, cases)).toMatchObject({ sent: 4, unnecessary: 4, missed: 3 });
     expect(await evaluateOutbox<[]>(async (e, ctx) => { await good(e, ctx); return { status: 'retry', error: 'x' }; }, cases))
       .toMatchObject({ sent: 0, missed: 3, errors: 0 });
