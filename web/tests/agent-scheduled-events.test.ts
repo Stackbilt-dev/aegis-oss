@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
-const { costReport, others } = vi.hoisted(() => ({ costReport: vi.fn(), others: vi.fn() }));
-vi.mock('../src/kernel/scheduled/cost-report.js', () => ({ runCostReport: costReport }));
+const { boardSync, others } = vi.hoisted(() => ({ boardSync: vi.fn(), others: vi.fn() }));
+vi.mock('../src/kernel/scheduled/board-sync.js', () => ({ runBoardSync: boardSync }));
 vi.mock('../src/kernel/scheduled/heartbeat.js', () => ({ runHeartbeat: others }));
 vi.mock('../src/kernel/scheduled/consolidation.js', () => ({ runMemoryConsolidation: others }));
 vi.mock('../src/kernel/scheduled/self-improvement.js', () => ({
@@ -31,7 +31,7 @@ vi.mock('../src/kernel/scheduled/cognitive-metrics.js', () => ({ runCognitiveMet
 vi.mock('../src/kernel/scheduled/argus-analytics.js', () => ({ runArgusAnalytics: others }));
 vi.mock('../src/kernel/scheduled/pr-ready.js', () => ({ runPrReadyFlag: others }));
 vi.mock('../src/kernel/scheduled/feed-watcher.js', () => ({ runFeedWatcher: others }));
-vi.mock('../src/kernel/scheduled/board-sync.js', () => ({ runBoardSync: others }));
+vi.mock('../src/kernel/scheduled/cost-report.js', () => ({ runCostReport: others }));
 vi.mock('../src/kernel/scheduled/content-drip.js', () => ({ runContentDrip: others }));
 vi.mock('../src/kernel/scheduled/agent-dispatch.js', () => ({ runAgentDispatch: others }));
 vi.mock('../src/kernel/scheduled/conversation-facts.js', () => ({ runConversationFactExtraction: others }));
@@ -53,6 +53,7 @@ import {
 } from '../src/kernel/scheduled-events.js';
 
 const SCHEMA = readFileSync(fileURLToPath(new URL('../schema.sql', import.meta.url)), 'utf8');
+const DOCS = readFileSync(fileURLToPath(new URL('../../docs/agent-events.md', import.meta.url)), 'utf8').replace(/\r/g, '');
 // Not in schema.sql; the columns docs/agent-events.md asks for.
 const INBOX = `CREATE TABLE agent_inbox (id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, channel TEXT, msg_type TEXT,
   subject TEXT, body TEXT, created_at TEXT DEFAULT (datetime('now')), acked_at TEXT);`;
@@ -60,7 +61,7 @@ const INBOX = `CREATE TABLE agent_inbox (id TEXT PRIMARY KEY, sender TEXT, recip
 let db: ReturnType<typeof createSqliteD1>;
 const env = () => ({ db } as unknown as EdgeEnv);
 const inner = vi.fn<BatchHandler>();
-const drain = (tasks: string[] = ['cost-report']) => drainOnce(db, withScheduledEvents<[]>({ env, tasks }, inner));
+const drain = (tasks: string[] = ['board-sync']) => drainOnce(db, withScheduledEvents<[]>({ env, tasks }, inner));
 const query = (sql: string) => db.raw.prepare(sql).all() as Array<Record<string, unknown>>;
 const taskNames = () => query('SELECT task_name FROM task_runs ORDER BY id').map((r) => r.task_name);
 const replies = () => query("SELECT * FROM agent_inbox WHERE sender = 'aegis'");
@@ -69,7 +70,7 @@ const makeReady = () => db.raw.exec("UPDATE agent_events SET available_at = '202
 
 async function fire(over: Partial<Parameters<typeof createTimer>[1]> = {}) {
   const dueAt = new Date(Date.now() - 60_000);
-  await createTimer(db, { createdBy: 'operator', dueAt, eventKind: SCHEDULED_TASK_EVENT, eventPayload: { task: 'cost-report' }, ...over });
+  await createTimer(db, { createdBy: 'operator', dueAt, eventKind: SCHEDULED_TASK_EVENT, eventPayload: { task: 'board-sync' }, ...over });
   return fireDueTimers(db);
 }
 function message(id: string, over: Record<string, string> = {}) {
@@ -80,7 +81,7 @@ function message(id: string, over: Record<string, string> = {}) {
 
 beforeEach(() => {
   db = createSqliteD1(SCHEMA + INBOX);
-  costReport.mockReset().mockResolvedValue(undefined);
+  boardSync.mockReset().mockResolvedValue(undefined);
   others.mockReset().mockResolvedValue(undefined);
   inner.mockReset().mockResolvedValue(undefined);
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -94,25 +95,26 @@ describe('the cycle', () => {
     try {
       await runScheduledTasks(env());
       const all = taskNames();
-      expect(all).toEqual(expect.arrayContaining(['inbox', 'cost-report', 'escalation', 'heartbeat']));
+      expect(all).toEqual(expect.arrayContaining(['inbox', 'board-sync', 'escalation', 'heartbeat']));
       db.raw.exec('DELETE FROM task_runs');
-      await runScheduledTasks(env(), { eventTasks: ['cost-report', 'inbox'] });
-      expect(taskNames()).toEqual(all.filter((n) => n !== 'cost-report' && n !== 'inbox'));
-      expect(costReport).toHaveBeenCalledTimes(1);
+      await runScheduledTasks(env(), { eventTasks: ['board-sync', 'inbox'] });
+      expect(taskNames()).toEqual(all.filter((n) => n !== 'board-sync' && n !== 'inbox'));
+      expect(boardSync).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('createAegisApp passes eventTasks on, and manual runs still work', async () => {
-    const aegis = createAegisApp({ operator: operatorConfig, eventTasks: ['cost-report'] });
+    const aegis = createAegisApp({ operator: operatorConfig, eventTasks: ['board-sync', 'consolidation'] });
     await aegis.runScheduled(env());
+    expect(taskNames()).not.toContain('consolidation'); // in the cycle every hour; board-sync only in even hours
     expect(taskNames()).toContain('inbox');
-    expect(taskNames()).not.toContain('cost-report');
-    expect(await runScheduledTask(env(), 'cost-report')).toMatchObject({ status: 'ok' });
+    expect(taskNames()).not.toContain('board-sync');
+    expect(await runScheduledTask(env(), 'board-sync')).toMatchObject({ status: 'ok' });
   });
 
-  it.each(['nope', 'escalation', 'heartbeat'])('refuses %s as an event task, before running anything', async (name) => {
+  it.each(['nope', 'escalation', 'heartbeat', 'cost-report'])('refuses %s as an event task, before running anything', async (name) => {
     expect(() => createAegisApp({ operator: operatorConfig, eventTasks: [name] })).toThrow(name);
     expect(() => withScheduledEvents<[]>({ env, tasks: [name] }, inner)).toThrow(name);
     await expect(runScheduledTasks(env(), { eventTasks: [name] })).rejects.toThrow(name);
@@ -123,16 +125,16 @@ describe('the cycle', () => {
 describe('task events', () => {
   it('a timer runs its task once, recorded like a cycle run', async () => {
     await fire();
-    expect(costReport).not.toHaveBeenCalled();
+    expect(boardSync).not.toHaveBeenCalled();
     expect(await drain()).toMatchObject({ claimed: 1, done: 1 });
     expect((await drain()).claimed).toBe(0);
-    expect(costReport).toHaveBeenCalledTimes(1);
-    expect(taskNames()).toEqual(['cost-report']);
+    expect(boardSync).toHaveBeenCalledTimes(1);
+    expect(taskNames()).toEqual(['board-sync']);
     expect(inner).not.toHaveBeenCalled();
   });
 
   it('a task that fails is recorded and not retried', async () => {
-    costReport.mockRejectedValue(new Error('no billing access'));
+    boardSync.mockRejectedValue(new Error('no billing access'));
     await fire();
     expect(await drain()).toMatchObject({ failed: 1, retried: 0 });
     expect(query('SELECT status, error FROM agent_events')).toEqual([{ status: 'failed', error: 'no billing access' }]);
@@ -140,15 +142,15 @@ describe('task events', () => {
   });
 
   it('agent timers can never run a task, even with a forged payload', async () => {
-    await fire({ createdBy: 'agent', eventPayload: { task: 'cost-report', timer: { created_by: 'operator' } } });
+    await fire({ createdBy: 'agent', eventPayload: { task: 'board-sync', timer: { created_by: 'operator' } } });
     expect(await drain()).toMatchObject({ failed: 1 });
-    expect(costReport).not.toHaveBeenCalled();
+    expect(boardSync).not.toHaveBeenCalled();
   });
 
   it('system timers can run a listed task', async () => {
     await fire({ createdBy: 'system' });
     expect(await drain()).toMatchObject({ done: 1 });
-    expect(costReport).toHaveBeenCalledTimes(1);
+    expect(boardSync).toHaveBeenCalledTimes(1);
   });
 
   it('tasks that are not listed never run', async () => {
@@ -156,16 +158,16 @@ describe('task events', () => {
     expect(await drain([])).toMatchObject({ failed: 1 });
     await fire({ eventPayload: null });
     expect(await drain()).toMatchObject({ failed: 1 });
-    expect(costReport).not.toHaveBeenCalled();
+    expect(boardSync).not.toHaveBeenCalled();
   });
 
   it('an event that is not from a timer goes to the handler', async () => {
     await enqueueEvent(db, {
-      source: 'webhook', kind: SCHEDULED_TASK_EVENT, payload: { task: 'cost-report', timer: { created_by: 'operator' } },
+      source: 'webhook', kind: SCHEDULED_TASK_EVENT, payload: { task: 'board-sync', timer: { created_by: 'operator' } },
     });
     expect(await drain()).toMatchObject({ done: 1 });
     expect(inner).toHaveBeenCalledTimes(1);
-    expect(costReport).not.toHaveBeenCalled();
+    expect(boardSync).not.toHaveBeenCalled();
   });
 
   it('a handler failure retries only its own events', async () => {
@@ -177,7 +179,7 @@ describe('task events', () => {
     expect(query("SELECT error FROM agent_events WHERE source = 'chat'")).toEqual([{ error: 'model down' }]);
     makeReady();
     expect(await drain()).toMatchObject({ claimed: 1, retried: 1 });
-    expect(costReport).toHaveBeenCalledTimes(1);
+    expect(boardSync).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the outcomes the handler returns', async () => {
@@ -190,11 +192,11 @@ describe('task events', () => {
   it('starts nothing once the lease is lost', async () => {
     const controller = new AbortController();
     controller.abort();
-    const event = { id: 'e1', source: 'timer', kind: SCHEDULED_TASK_EVENT, payload: { task: 'cost-report', timer: { created_by: 'system' } } } as AgentEvent;
+    const event = { id: 'e1', source: 'timer', kind: SCHEDULED_TASK_EVENT, payload: { task: 'board-sync', timer: { created_by: 'system' } } } as AgentEvent;
     const ctx = { principal: 'operator', runId: 'r', signal: controller.signal, renew: async () => 0 } as RunContext;
-    const result = await withScheduledEvents<[]>({ env, tasks: ['cost-report'] }, inner)([event], ctx);
+    const result = await withScheduledEvents<[]>({ env, tasks: ['board-sync'] }, inner)([event], ctx);
     expect(result).toMatchObject({ e1: { status: 'retry' } });
-    expect(costReport).not.toHaveBeenCalled();
+    expect(boardSync).not.toHaveBeenCalled();
   });
 });
 
@@ -213,6 +215,40 @@ describe('agent message events', () => {
     expect(query('SELECT source_id FROM agent_events ORDER BY source_id').map((r) => r.source_id)).toEqual(['broadcast', 'new', 'old']);
     expect(unread()).toEqual(['broadcast', 'new', 'old']);
     await expect(forwardInboxMessages(db, { limit: 0 })).rejects.toThrow('limit');
+  });
+
+  it('handles messages oldest first, across batches and past 9', async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `z${99 - i}`); // the reverse of id order
+    for (const [i, id] of ids.entries()) message(id, { msg_type: 'message', created_at: `2026-01-01 00:00:${10 + i}` });
+    await forwardInboxMessages(db);
+    const handled: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      await drainOnce(db, async (events) => { handled.push(...events.map((e) => e.sourceId)); }, { batchLimit: 5 });
+    }
+    expect(handled).toEqual(ids);
+  });
+
+  it('reports messages left unread by a failed event, and the documented fix forwards them again', async () => {
+    message('a');
+    message('peer-only', { recipient: 'codebeast' });
+    const notify = vi.fn(async () => {});
+    const task = createInboxForwardTask({ notify });
+    await task.run(env());
+    const noEnv = withScheduledEvents<[]>({ env: () => { throw new Error('bad config'); } }, inner);
+    for (let i = 0; i < 3; i++) { await drainOnce(db, noEnv); makeReady(); }
+    expect(query('SELECT status, error FROM agent_events')).toEqual([{ status: 'failed', error: 'bad config' }]);
+    expect(unread()).toEqual(['a']);
+
+    message('b');
+    await expect(task.run(env())).rejects.toThrow('1 agent message(s)');
+    expect(notify).toHaveBeenCalledTimes(2); // 'b' was still forwarded
+
+    const sql = /```sql\n(DELETE FROM agent_events[\s\S]*?)```/.exec(DOCS)![1];
+    db.raw.exec(sql);
+    await task.run(env());
+    expect(await drain()).toMatchObject({ claimed: 2, done: 2 });
+    expect(unread()).toEqual([]);
+    await task.run(env());
   });
 
   it('handles a message once, even if the hourly task got there first', async () => {

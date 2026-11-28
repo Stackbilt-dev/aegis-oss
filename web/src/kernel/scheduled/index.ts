@@ -209,9 +209,18 @@ export function listCoreScheduledTasks(): Array<{ name: string; phase: TaskKind 
   return CORE_TASKS.map(({ name, phase }) => ({ name, phase }));
 }
 
-// escalation hands its stale items to heartbeat in memory, so the two only
-// work together, in the cycle.
-const CYCLE_ONLY_TASKS = new Set(['escalation', 'heartbeat']);
+// Tasks that can't move to events:
+// - escalation hands its stale items to heartbeat in memory, so the two only
+//   work together, in the cycle.
+// - The rest check the UTC hour or weekday themselves and return early, which
+//   is recorded as 'ok'. On a timer at any other time they would silently
+//   never run. A test checks this list against the task files.
+const CYCLE_ONLY_TASKS = new Set([
+  'escalation', 'heartbeat',
+  'argus-heartbeat', 'cognitive-metrics', 'pr-ready', 'entropy', 'social-engage',
+  'argus-analytics', 'dev-activity', 'feed-watcher', 'cost-report', 'issue-proposer',
+  'reflection', 'operator-log', 'daily-digest', 'curiosity',
+]);
 
 /** Check a list of core tasks to run from events instead of the cycle. Throws on a name that can't be. */
 export function assertEventTasks(names: readonly string[]): ReadonlySet<string> {

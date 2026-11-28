@@ -125,7 +125,8 @@ export interface AegisAppConfig {
    * Core scheduled tasks the hourly cycle skips because events run them
    * instead (#100 step 5; see kernel/scheduled-events). Listing a task only
    * stops the cycle running it, so set up its timer or forwarder too. Default
-   * none. Unknown names, 'escalation' and 'heartbeat' throw. Manual runs still work.
+   * none. Throws on unknown names and on tasks that only work in the cycle (see
+   * docs/agent-events.md). Manual runs still work.
    */
   eventTasks?: readonly string[];
 

@@ -111,6 +111,8 @@ export function withScheduledEvents<A extends unknown[]>(
 /**
  * Add an event for each unread agent_inbox message to AEGIS that doesn't have
  * one yet, oldest first. Messages stay unread until their event is handled.
+ * These events share a created_at, and claimBatch breaks ties by id, so their
+ * ids are numbered to keep that order.
  * Use one principal: each principal gets its own event for a message.
  */
 export async function forwardInboxMessages(
@@ -123,7 +125,8 @@ export async function forwardInboxMessages(
   const now = (opts.now ?? new Date()).toISOString();
   const result = await db.prepare(
     `INSERT INTO agent_events (id, principal, source, source_id, kind, payload, status, attempts, max_attempts, available_at, created_at, updated_at)
-     SELECT lower(hex(randomblob(16))), ?, ?, i.id, ?, '{}', 'pending', 0, ?, ?, ?, ?
+     SELECT printf('inbox-%09d-', row_number() OVER (ORDER BY i.created_at, i.id)) || lower(hex(randomblob(16))),
+            ?, ?, i.id, ?, '{}', 'pending', 0, ?, ?, ?, ?
        FROM agent_inbox AS i
       WHERE (i.recipient = 'aegis' OR i.recipient = 'all') AND i.acked_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM agent_events WHERE principal = ? AND source = ? AND source_id = i.id)
@@ -139,7 +142,9 @@ export async function forwardInboxMessages(
 /**
  * A scheduled task (createAegisApp({ scheduledTasks })) that forwards unread
  * messages every tick. Pass `notify` to wake the runner, e.g.
- * (env, p) => notifyRunner(env.AGENT_RUNNER, p).
+ * (env, p) => notifyRunner(env.AGENT_RUNNER, p). Afterwards it throws if any
+ * message is still unread but its event failed: that message won't be
+ * forwarded again, so the problem has to show up in task_runs.
  */
 export function createInboxForwardTask<TEnv extends EdgeEnv = EdgeEnv>(opts: {
   name?: string;
@@ -154,6 +159,14 @@ export function createInboxForwardTask<TEnv extends EdgeEnv = EdgeEnv>(opts: {
     run: async (env) => {
       const forwarded = await forwardInboxMessages(env.db, { principal, limit: opts.limit });
       if (forwarded > 0) await opts.notify?.(env, principal);
+      const stuck = await env.db.prepare(
+        `SELECT COUNT(*) AS n FROM agent_inbox AS i
+           JOIN agent_events AS e ON e.principal = ? AND e.source = ? AND e.source_id = i.id
+          WHERE (i.recipient = 'aegis' OR i.recipient = 'all') AND i.acked_at IS NULL AND e.status = 'failed'`,
+      ).bind(principal, INBOX_EVENT_SOURCE).first<{ n: number }>();
+      if (Number(stuck?.n ?? 0) > 0) {
+        throw new Error(`${stuck?.n} agent message(s) are still unread but their events failed; see docs/agent-events.md`);
+      }
     },
   };
 }
