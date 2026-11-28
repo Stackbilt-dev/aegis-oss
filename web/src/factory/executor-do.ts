@@ -69,6 +69,11 @@ import {
   type TaskRepoTarget,
 } from './repo.js';
 import { claimNextSandboxTask, type CCTaskRow } from './claim.js';
+import { CCTaskContract } from '../contracts/cc-task.contract.js';
+import { sqlNotIn, terminalStates } from '../contracts/enforce.js';
+
+// Completion/failure never overwrites a terminal state (CCTask contract, #75).
+const CC_TASK_NOT_TERMINAL_SQL = sqlNotIn('status', terminalStates(CCTaskContract));
 
 /** Bindings and secrets the executor reads. Declare them in your Worker's wrangler config. */
 export interface TaskExecutorEnv {
@@ -556,9 +561,11 @@ export function createTaskExecutorDO(config: TaskExecutorConfig) {
 
         // Complete. The branch is only known after publication now that it is
         // derived from the change, so record the final name rather than the plan's.
-        await this.env.DB.prepare(
+        // Not over a terminal state (#75): a task cancelled while it ran stays
+        // cancelled, but keeps the link to what was published.
+        const completed = await this.env.DB.prepare(
           `UPDATE cc_tasks SET status = 'completed', result = ?, pr_url = ?, branch = ?, exit_code = 0,
-           failure_kind = NULL, retryable = 0, completed_at = datetime('now') WHERE id = ?`,
+           failure_kind = NULL, retryable = 0, completed_at = datetime('now') WHERE id = ? AND ${CC_TASK_NOT_TERMINAL_SQL}`,
         )
           .bind(
             `${published.attached
@@ -569,6 +576,11 @@ export function createTaskExecutorDO(config: TaskExecutorConfig) {
             task.id,
           )
           .run();
+        if (!completed.meta?.changes) {
+          console.warn(`[task-executor-do] ${task.id.slice(0, 8)} ended while not running (cancelled?); recording ${published.prUrl} only`);
+          await this.env.DB.prepare('UPDATE cc_tasks SET pr_url = ?, branch = ? WHERE id = ?')
+            .bind(published.prUrl, published.branch, task.id).run();
+        }
 
         this.setState({ ...this.state, taskId: null, phase: 'done' });
         console.log(`[task-executor-do] ${task.id.slice(0, 8)} → completed — ${published.prUrl}`);
@@ -593,7 +605,7 @@ export function createTaskExecutorDO(config: TaskExecutorConfig) {
           // its change merges, every subsequent run would report failed.
           await this.env.DB.prepare(
             `UPDATE cc_tasks SET status = 'completed', result = ?, exit_code = 0,
-             failure_kind = NULL, retryable = 0, completed_at = datetime('now') WHERE id = ?`,
+             failure_kind = NULL, retryable = 0, completed_at = datetime('now') WHERE id = ? AND ${CC_TASK_NOT_TERMINAL_SQL}`,
           )
             .bind('No changes to publish — the change is already present on the base branch', task.id)
             .run();
@@ -731,7 +743,7 @@ export function createTaskExecutorDO(config: TaskExecutorConfig) {
       console.error(`[task-executor-do] ${taskId.slice(0, 8)} failed:`, error.slice(0, 200));
       await this.env.DB.prepare(
         `UPDATE cc_tasks SET status = 'failed', error = ?, failure_kind = ?, retryable = ?,
-         exit_code = ?, completed_at = datetime('now') WHERE id = ?`,
+         exit_code = ?, completed_at = datetime('now') WHERE id = ? AND ${CC_TASK_NOT_TERMINAL_SQL}`,
       )
         .bind(error.slice(0, 1000), failureKind, retryable ? 1 : 0, exitCode, taskId)
         .run();

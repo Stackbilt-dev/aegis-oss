@@ -250,7 +250,7 @@ describe('cc-tasks routes', () => {
 
   describe('POST /api/cc-tasks/:id/start', () => {
     it('marks task as running', async () => {
-      const db = createMockDb();
+      const db = createMockDb({ firstResults: [{ status: 'pending', authority: 'operator', approved_at: null }] });
       const app = createApp(db);
 
       const res = await app.request('/api/cc-tasks/task-1/start', {
@@ -266,7 +266,7 @@ describe('cc-tasks routes', () => {
     });
 
     it('stores preflight context when provided', async () => {
-      const db = createMockDb();
+      const db = createMockDb({ firstResults: [{ status: 'pending', authority: 'operator', approved_at: null }] });
       const app = createApp(db);
 
       const res = await app.request('/api/cc-tasks/task-1/start', {
@@ -283,16 +283,16 @@ describe('cc-tasks routes', () => {
       });
 
       expect(res.status).toBe(200);
-      expect(db._queries[0].sql).toContain('preflight_json = COALESCE(?, preflight_json)');
-      expect(db._queries[0].bindings[0]).toBe('sess-1');
-      expect(JSON.parse(String(db._queries[0].bindings[1]))).toMatchObject({
+      expect(db._queries[1].sql).toContain('preflight_json = COALESCE(?, preflight_json)');
+      expect(db._queries[1].bindings[0]).toBe('sess-1');
+      expect(JSON.parse(String(db._queries[1].bindings[1]))).toMatchObject({
         repo: 'aegis',
         repo_exists: true,
       });
     });
 
     it('handles missing body gracefully', async () => {
-      const db = createMockDb();
+      const db = createMockDb({ firstResults: [{ status: 'pending', authority: 'operator', approved_at: null }] });
       const app = createApp(db);
 
       const res = await app.request('/api/cc-tasks/task-1/start', {
@@ -307,7 +307,7 @@ describe('cc-tasks routes', () => {
 
   describe('POST /api/cc-tasks/:id/complete', () => {
     it('marks task as completed', async () => {
-      const db = createMockDb({ runMeta: [{ changes: 1 }] });
+      const db = createMockDb({ firstResults: [{ status: 'running' }], runMeta: [{ changes: 1 }] });
       const app = createApp(db);
 
       const res = await app.request('/api/cc-tasks/task-1/complete', {
@@ -325,6 +325,7 @@ describe('cc-tasks routes', () => {
       // run() calls: 1) update task status, 2) cascade cancel dependents, 3+) recursive cascade per dep
       // all() call: SELECT cancelled deps for recursive cascade
       const db = createMockDb({
+        firstResults: [{ status: 'running' }],
         runMeta: [
           { changes: 1 },  // update task to failed
           { changes: 2 },  // cascade cancel 2 dependents
@@ -354,6 +355,7 @@ describe('cc-tasks routes', () => {
 
     it('classifies failed tasks and persists autopsy metadata', async () => {
       const db = createMockDb({
+        firstResults: [{ status: 'running' }],
         runMeta: [
           { changes: 1 },
           { changes: 0 },
@@ -385,17 +387,17 @@ describe('cc-tasks routes', () => {
       expect(json.failure_kind).toBe('repo_missing');
       expect(json.retryable).toBe(false);
 
-      expect(db._queries[0].sql).toContain('failure_kind = ?');
-      expect(db._queries[0].bindings[7]).toBe('repo_missing');
-      expect(db._queries[0].bindings[8]).toBe(0);
+      expect(db._queries[1].sql).toContain('failure_kind = ?');
+      expect(db._queries[1].bindings[7]).toBe('repo_missing');
+      expect(db._queries[1].bindings[8]).toBe(0);
 
-      const autopsy = JSON.parse(String(db._queries[0].bindings[9]));
+      const autopsy = JSON.parse(String(db._queries[1].bindings[9]));
       expect(autopsy.kind).toBe('repo_missing');
       expect(autopsy.system_contract).toBe('repo_target_missing');
     });
 
     it('normalizes unknown status to failed', async () => {
-      const db = createMockDb({ runMeta: [{ changes: 1 }] });
+      const db = createMockDb({ firstResults: [{ status: 'running' }], runMeta: [{ changes: 1 }] });
       const app = createApp(db);
 
       const res = await app.request('/api/cc-tasks/task-1/complete', {

@@ -270,7 +270,12 @@ export async function toolAegisUpdateGoal(args: Record<string, unknown>, env: Ed
   const id = args.id as string;
   const status = args.status as 'paused' | 'completed' | 'failed';
   if (!id || !status) return { content: [{ type: 'text', text: 'Error: id and status are required' }], isError: true };
-  await updateGoalStatus(env.db, id, status);
+  if (!(await updateGoalStatus(env.db, id, status))) {
+    return {
+      content: [{ type: 'text', text: `Error: goal ${id} was not changed: it doesn't exist, or its current status doesn't allow moving to ${status} (completed and failed goals are final)` }],
+      isError: true,
+    };
+  }
   return { content: [{ type: 'text', text: `Goal ${id} marked as ${status}` }] };
 }
 

@@ -91,8 +91,10 @@ export async function handleGoalTool(
 
   if (name === 'update_goal_status') {
     const i = input as { id: string; status: 'paused' | 'completed' | 'failed' };
-    await updateGoalStatus(db, i.id, i.status);
-    return `Goal ${i.id} marked as ${i.status}`;
+    const changed = await updateGoalStatus(db, i.id, i.status);
+    return changed
+      ? `Goal ${i.id} marked as ${i.status}`
+      : `Goal ${i.id} was not changed: it doesn't exist, or its current status doesn't allow moving to ${i.status} (completed and failed goals are final).`;
   }
 
   if (name === 'list_goal_actions') {
