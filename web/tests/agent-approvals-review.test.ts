@@ -74,6 +74,34 @@ describe('the asking event never stays deferred for good', () => {
     expect(eventStatus(db, eventId)).toBe('done');
   });
 
+  it('a failed close of the asking event retries the batch instead of stranding it', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const { id: eventId } = await enqueueEvent(db, { source: 'g', sourceId: 'd', kind: 'webhook' });
+    hold(db, eventId);
+    const req = await requestApproval(db, { eventId, tool: { name: 'x' }, summary: 's' });
+    await decideApproval(db, req.token, { decision: 'deny' }); // lands before the event is parked
+    db.raw.prepare("UPDATE agent_events SET status = 'deferred', defer_reason = ? WHERE id = ?").run(`awaiting approval ${req.token}`, eventId);
+    let failOnce = true;
+    const flaky = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'prepare') return (sql: string) => {
+          if (failOnce && sql.includes("SET status = 'done'") && sql.includes('defer_reason')) { failOnce = false; throw new Error('D1_ERROR: network'); }
+          return target.prepare(sql);
+        };
+        return Reflect.get(target, prop);
+      },
+    }) as DB;
+    const inner = vi.fn(async () => undefined);
+    const handler = withApprovals({ db: () => flaky, tools: {} }, inner);
+    const first = await runUntilIdle(flaky, handler);
+    expect(first.runs[0]).toMatchObject({ retried: 1 });
+    expect(inner).not.toHaveBeenCalled();
+    makeReady(db);
+    await runUntilIdle(db, handler);
+    expect(eventStatus(db, eventId)).toBe('done');
+    expect(inner).toHaveBeenCalledTimes(1);
+  });
+
   it('a decision closes only events deferred for an approval', async () => {
     const db = createSqliteD1(SCHEMA);
     const { id: eventId } = await enqueueEvent(db, { source: 'g', sourceId: 'd', kind: 'webhook' });

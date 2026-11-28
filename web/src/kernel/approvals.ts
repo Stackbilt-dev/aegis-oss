@@ -680,7 +680,10 @@ export function withApprovals<A extends unknown[]>(
       if (isApprovalEvent(event)) outcomes[event.id] = await executeApproval(db, event, opts.tools, ctx, args);
       else rest.push(event);
     }
-    try { await closeAskingEvents(db, rest); } catch { /* best effort: decide/expire already closed it in the usual order */ }
+    // Before the inner handler, so a failed close (D1 error) throws here and
+    // the runner retries the batch before any of its side effects; approval
+    // events already settled above are idempotent on retry.
+    await closeAskingEvents(db, rest);
     if (rest.length === 0) return outcomes;
 
     const result = await inner(rest, ctx, ...args);
