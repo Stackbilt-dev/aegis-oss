@@ -709,7 +709,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   events INTEGER NOT NULL DEFAULT 0,             -- events in the run's batch
   requested INTEGER NOT NULL DEFAULT 0,          -- messages the handler asked to send
   messages INTEGER NOT NULL DEFAULT 0,           -- messages actually queued
-  error TEXT,                                    -- set when the handler threw (nothing was queued)
+  error TEXT,                                    -- set when the handler threw or the commit failed (nothing was queued)
   created_at TEXT NOT NULL                       -- ISO-8601; compared as text
 );
 

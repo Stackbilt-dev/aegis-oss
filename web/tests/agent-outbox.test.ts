@@ -413,22 +413,56 @@ describe('dispatch', () => {
     expect(await dispatchOutbox(db, { channels: email(async () => undefined, { digest: true }), now: T0 })).toMatchObject({ sent: 2, folded: 0 });
   });
 
-  it('does not pile up digests: none at the rate limit, and one unsent per recipient', async () => {
+  it('a digest still waiting to retry does not stop the next one from folding', async () => {
     const db = createSqliteD1(SCHEMA);
-    const pair = () => { put(db, { priority: 'low' }); put(db, { priority: 'low' }); };
-    const unsentDigests = () => (db.raw.prepare("SELECT COUNT(*) AS n FROM agent_outbox WHERE run_id IS NULL AND body LIKE '%---%' AND status = 'pending'").get() as { n: number }).n;
-    const limited = email(async () => undefined, { digest: true, rateLimit: { max: 1, windowMs: HOUR } });
-    for (let i = 0; i < 5; i++) { pair(); await dispatchOutbox(db, { channels: limited, now: later(i * MIN) }); }
-    expect(unsentDigests()).toBe(0);
-    // The eight that waited become one digest once there is room again.
-    expect(await dispatchOutbox(db, { channels: limited, now: later(HOUR) })).toMatchObject({ sent: 1, folded: 8 });
+    const lows = (n: number) => { for (let i = 0; i < n; i++) put(db, { priority: 'low' }); };
+    const delivered: Array<string | null> = [];
+    const send = vi.fn(async (m: OutboxMessage) => { delivered.push(m.subject); }).mockRejectedValueOnce(new Error('503'));
+    const channels = { email: { send, digest: true, quietHours: { start: 22, end: 7, timeZone: 'UTC' } } };
+    lows(2);
+    expect(await dispatchOutbox(db, { channels, now: new Date('2026-06-01T21:00:00.000Z') })).toMatchObject({ folded: 2, retried: 1 });
+    lows(8);
+    expect(await dispatchOutbox(db, { channels, now: new Date('2026-06-01T23:00:00.000Z') })).toMatchObject({ folded: 0, sent: 0 });
+    expect(await dispatchOutbox(db, { channels, now: new Date('2026-06-02T07:00:00.000Z') })).toMatchObject({ folded: 8, sent: 2 });
+    expect(delivered.sort()).toEqual(['2 updates', '8 updates']);
+  });
 
-    const down = email(async () => { throw new Error('503'); }, { digest: true });
-    pair();
-    expect(await dispatchOutbox(db, { channels: down, now: later(3 * HOUR), limit: 1 })).toMatchObject({ folded: 2, retried: 1 });
-    pair();
-    expect(await dispatchOutbox(db, { channels: down, now: later(3 * HOUR), limit: 1 })).toMatchObject({ folded: 0 });
-    expect(unsentDigests()).toBe(1);
+  it('still folds during an outage and at the rate limit, so nothing goes out singly', async () => {
+    const pair = (db: DB) => { put(db, { priority: 'low' }); put(db, { priority: 'low' }); };
+    const tried: Array<string | null> = [];
+
+    const outage = createSqliteD1(SCHEMA);
+    const down = email(async (m) => { tried.push(m.subject); throw new Error('503'); }, { digest: true });
+    pair(outage);
+    await dispatchOutbox(outage, { channels: down, now: T0 });
+    pair(outage);
+    await dispatchOutbox(outage, { channels: down, now: later(1) });
+    expect(tried).toEqual(['2 updates', '2 updates']);
+
+    const limited = createSqliteD1(SCHEMA);
+    const sent: Array<string | null> = [];
+    const channels = email(async (m) => { sent.push(m.subject); }, { digest: true, rateLimit: { max: 1, windowMs: HOUR } });
+    pair(limited);
+    await dispatchOutbox(limited, { channels, now: T0 });
+    pair(limited);
+    expect(await dispatchOutbox(limited, { channels, now: later(1) })).toMatchObject({ folded: 2, sent: 0 });
+    await dispatchOutbox(limited, { channels, now: later(HOUR) });
+    expect(sent).toEqual(['2 updates', '2 updates']);
+  });
+
+  it('does not make a one-message digest when another dispatcher takes the rest first', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const taken = put(db, { priority: 'low' });
+    const left = put(db, { priority: 'low' });
+    const batch = db.batch.bind(db);
+    // The first batch is the fold, after its recipient query counted two.
+    vi.spyOn(db, 'batch').mockImplementationOnce((statements) => {
+      db.raw.prepare("UPDATE agent_outbox SET status = 'sent' WHERE id = ?").run(taken);
+      return batch(statements);
+    });
+    expect(await dispatchOutbox(db, { channels: email(async () => undefined, { digest: true }), now: T0 })).toMatchObject({ folded: 0, sent: 1 });
+    expect(get(db, left)).toMatchObject({ status: 'sent', digest_id: null });
+    expect(count(db, 'agent_outbox')).toBe(2);
   });
 
   it('one busy queue does not starve another', async () => {
@@ -489,6 +523,16 @@ describe('senders', () => {
       expect(error).toBeInstanceOf(Error);
       expect(error instanceof OutboxPermanentError).toBe(permanent);
     }
+  });
+
+  it('a response body whose cancel never settles does not delay the result', async () => {
+    const send = createEmailSender({ apiKey: 'k', from: 'f@example.com', allowedRecipients: ['a@example.com'] });
+    const stuck = (status: number) => vi.stubGlobal('fetch', async () =>
+      new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }), { status }));
+    stuck(200);
+    await send(message(), sendCtx);
+    stuck(422);
+    await expect(send(message(), sendCtx)).rejects.toBeInstanceOf(OutboxPermanentError);
   });
 
   it('webhooks go only to named https endpoints, without following redirects', async () => {

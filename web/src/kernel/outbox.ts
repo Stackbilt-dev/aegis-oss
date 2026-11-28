@@ -193,7 +193,7 @@ export async function collectRun<A extends unknown[]>(
 
 /**
  * Wrap a runner handler so each run ends in one recorded outcome:
- *   ask    — an event was parked for an approval (its messages, if any, are still queued);
+ *   ask    — the handler deferred an event it still held for an approval (messages are still queued);
  *   send   — otherwise, at least one message was queued;
  *   silent — otherwise. This is the default: a handler that sends nothing is silent.
  * Put it outside withApprovals: withOutbox({ db }, withApprovals({ … }, handler)).
@@ -385,19 +385,11 @@ export function inQuietHours(quiet: NonNullable<OutboxChannel['quietHours']>, at
 
 /**
  * Fold ready low-priority messages into one normal-priority digest per
- * recipient. Does nothing while the rate limit is reached, or while the
- * recipient's last digest is still unsent, so digests don't pile up.
- * Returns how many messages were folded.
+ * recipient. Returns how many were folded. Never skips a fold (say, at the
+ * rate limit or while an older digest is unsent): claimNext would then send
+ * those messages one by one, and a message already tried can't be folded.
  */
-async function foldDigests(
-  db: D1Database, principal: string, channel: string, config: OutboxChannel, at: Date,
-): Promise<number> {
-  const now = at.toISOString();
-  const { max, windowMs } = config.rateLimit ?? DEFAULT_RATE_LIMIT;
-  const used = await db.prepare(
-    'SELECT COUNT(*) AS n FROM agent_outbox_attempts WHERE principal = ? AND channel = ? AND attempted_at > ?',
-  ).bind(principal, channel, new Date(at.getTime() - windowMs).toISOString()).first<{ n: number }>();
-  if (Number(used?.n ?? 0) >= Math.floor(max)) return 0;
+async function foldDigests(db: D1Database, principal: string, channel: string, now: string): Promise<number> {
   const ready = `principal = ? AND channel = ? AND status = 'pending' AND priority = 'low' AND attempts = 0 AND send_after <= ?`;
   const { results } = await db.prepare(
     `SELECT recipient FROM agent_outbox WHERE ${ready} GROUP BY recipient HAVING COUNT(*) >= 2`,
@@ -406,8 +398,8 @@ async function foldDigests(
   for (const { recipient } of results ?? []) {
     const digestId = crypto.randomUUID();
     // Both or neither. The digest's text is built from the rows this batch
-    // marked, so a concurrent fold can't put a message in two digests. Both
-    // conditions are checked again here, since another fold may have just run.
+    // marked, so a concurrent fold can't put a message in two digests. The
+    // count is checked again here, since another dispatcher may have just run.
     const [marked] = await db.batch([
       db.prepare(
         `UPDATE agent_outbox SET status = 'folded', digest_id = ?, updated_at = ?
@@ -415,15 +407,8 @@ async function foldDigests(
                   SELECT id FROM agent_outbox
                    WHERE ${ready} AND recipient = ?
                      AND (SELECT COUNT(*) FROM agent_outbox WHERE ${ready} AND recipient = ?) >= 2
-                     AND NOT EXISTS (
-                           SELECT 1 FROM agent_outbox d
-                            WHERE d.principal = ? AND d.channel = ? AND d.recipient = ? AND d.status IN ('pending', 'sending')
-                              AND EXISTS (SELECT 1 FROM agent_outbox part WHERE part.digest_id = d.id))
                    ORDER BY send_after, id LIMIT ${MAX_DIGEST_PARTS})`,
-      ).bind(
-        digestId, now, principal, channel, now, recipient, principal, channel, now, recipient,
-        principal, channel, recipient,
-      ),
+      ).bind(digestId, now, principal, channel, now, recipient, principal, channel, now, recipient),
       db.prepare(
         `INSERT INTO agent_outbox (id, principal, channel, recipient, subject, body, priority, max_attempts, send_after, created_at, updated_at)
          SELECT ?, ?, ?, ?, COUNT(*) || ' updates', group_concat(part, char(10) || char(10) || '---' || char(10) || char(10)),
@@ -566,7 +551,7 @@ export async function dispatchOutbox(db: D1Database, options: DispatchOptions): 
     queues.push({ principal, channel, config });
     if (config.digest && !(config.quietHours && inQuietHours(config.quietHours, clock()))) {
       try {
-        summary.folded += await foldDigests(db, principal, channel, config, clock());
+        summary.folded += await foldDigests(db, principal, channel, start);
       } catch (error) {
         summary.errors.push(`digest ${principal}/${channel}: ${errorText(error)}`);
       }

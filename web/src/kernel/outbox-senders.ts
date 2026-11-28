@@ -8,9 +8,10 @@
 import { OutboxPermanentError, type OutboxSender } from './outbox.js';
 
 /** Other 4xx and unfollowed redirects won't change on a retry. */
-async function assertDelivered(res: Response, what: string): Promise<void> {
-  // Only the status is used; an unread body would hold the connection open.
-  await res.body?.cancel().catch(() => undefined);
+function assertDelivered(res: Response, what: string): void {
+  // Only the status is used, and an unread body would hold the connection
+  // open. Not awaited: a slow cancel must not turn a delivery into a timeout.
+  res.body?.cancel().catch(() => undefined);
   if (res.ok) return;
   const message = `${what} returned HTTP ${res.status}`;
   const retryable = res.status >= 500 || res.status === 408 || res.status === 409 || res.status === 425 || res.status === 429;
@@ -38,7 +39,7 @@ export function createEmailSender(config: { apiKey: string; from: string; allowe
       body: JSON.stringify({ from: config.from, to: [to], subject: message.subject ?? 'Update', text: message.body }),
       signal,
     });
-    await assertDelivered(res, 'email provider');
+    assertDelivered(res, 'email provider');
   };
 }
 
@@ -69,7 +70,7 @@ export function createWebhookSender(config: {
       redirect: 'manual',
       signal,
     });
-    await assertDelivered(res, 'webhook');
+    assertDelivered(res, 'webhook');
   };
 }
 
