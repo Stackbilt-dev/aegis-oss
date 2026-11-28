@@ -6,10 +6,16 @@ import { GENESIS_HASH } from '../../lib/audit-chain/types.js';
 
 const NAMESPACE = 'task-runner';
 
-/** Read the latest chain head from D1, or GENESIS_HASH if empty. */
+/**
+ * Read the latest chain head from D1, or GENESIS_HASH if empty.
+ *
+ * created_at has one-second resolution and a cycle writes many records per
+ * second, so rowid breaks ties: it follows insertion order. Every rowid table
+ * has one, whatever primary key a deployment chose.
+ */
 export async function getChainHead(db: D1Database): Promise<string> {
   const row = await db.prepare(
-    'SELECT hash FROM task_audit_chain WHERE namespace = ? ORDER BY created_at DESC LIMIT 1'
+    'SELECT hash FROM task_audit_chain WHERE namespace = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'
   ).bind(NAMESPACE).first<{ hash: string }>();
   return row?.hash ?? GENESIS_HASH;
 }
