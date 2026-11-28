@@ -48,10 +48,33 @@ export function buildImgForgeConfig(env: EdgeEnv): ImgForgeConfig | undefined {
 
 type TaskKind = 'heartbeat' | 'cron';
 
-// Per-cron-run error tracker -- aggregates/deduplicates errors within each cycle
-let errorTracker: InMemoryErrorTracker | null = null;
-// Chain head -- loaded once per cron run, updated after each task
-let chainHead: string | null = null;
+/** Outcome of one task run, as recorded in task_runs. */
+export interface TaskRunResult {
+  name: string;
+  status: 'ok' | 'error';
+  durationMs: number;
+  error?: string;
+}
+
+// Per-run state. Each cron cycle (and each manual run) gets its own, so a
+// manual run that overlaps a cron cycle in the same isolate can't clobber the
+// cycle's error tracker or audit-chain head.
+interface RunState {
+  // Aggregates/deduplicates errors within the run
+  errorTracker: InMemoryErrorTracker;
+  // Audit chain head -- loaded once per run, updated after each task
+  chainHead: string | null;
+}
+
+async function newRunState(db: D1Database): Promise<RunState> {
+  let chainHead: string | null;
+  try {
+    chainHead = await getChainHead(db);
+  } catch {
+    chainHead = null; // audit chain is best-effort
+  }
+  return { errorTracker: new InMemoryErrorTracker(), chainHead };
+}
 
 async function recordTaskRun(
   db: D1Database,
@@ -71,10 +94,11 @@ async function recordTaskRun(
 
 async function runTask(
   env: EdgeEnv,
+  state: RunState,
   name: string,
   kind: TaskKind,
   fn: (env: EdgeEnv) => Promise<void>,
-): Promise<void> {
+): Promise<TaskRunResult> {
   const start = Date.now();
   try {
     await fn(env);
@@ -83,12 +107,13 @@ async function runTask(
 
     // Audit chain: record successful execution
     try {
-      if (chainHead !== null) {
-        chainHead = await writeTaskAuditRecord(env.db, {
-          taskName: name, status: 'ok', durationMs: duration, chainHead,
+      if (state.chainHead !== null) {
+        state.chainHead = await writeTaskAuditRecord(env.db, {
+          taskName: name, status: 'ok', durationMs: duration, chainHead: state.chainHead,
         });
       }
     } catch { /* audit is best-effort */ }
+    return { name, status: 'ok', durationMs: duration };
   } catch (err) {
     const duration = Date.now() - start;
     const msg = err instanceof Error ? err.message : String(err);
@@ -96,25 +121,93 @@ async function runTask(
     await recordTaskRun(env.db, name, 'error', duration, msg);
 
     // Error tracker: aggregate for end-of-cycle summary
-    errorTracker?.track(err instanceof Error ? err : new Error(msg));
+    state.errorTracker.track(err instanceof Error ? err : new Error(msg));
 
     // Audit chain: record failure
     try {
-      if (chainHead !== null) {
-        chainHead = await writeTaskAuditRecord(env.db, {
+      if (state.chainHead !== null) {
+        state.chainHead = await writeTaskAuditRecord(env.db, {
           taskName: name, status: 'error', durationMs: duration,
-          errorMessage: msg, chainHead,
+          errorMessage: msg, chainHead: state.chainHead,
         });
       }
     } catch { /* audit is best-effort */ }
+    return { name, status: 'error', durationMs: duration, error: msg };
   }
+}
+
+// --- Core Task Registry ---
+// Every core scheduled task, by the name it records in task_runs. The phases
+// below run these by name, so any task the cron cycle runs can also be run on
+// its own with runScheduledTask(). The registry holds no schedule: hour gates
+// live in the phases, and many tasks also gate themselves internally
+// (watermarks, "already ran today" checks), which a manual run still obeys.
+
+export interface CoreScheduledTask {
+  name: string;
+  phase: TaskKind;
+  run: (env: EdgeEnv) => Promise<void>;
+}
+
+const CORE_TASKS: readonly CoreScheduledTask[] = [
+  // Heartbeat phase.
+  // In the cycle, escalation's stale items feed the heartbeat task. Run alone,
+  // escalation discards them and heartbeat runs without them.
+  { name: 'escalation', phase: 'heartbeat', run: async (env) => { await runAgendaEscalation(env); } },
+  { name: 'ci-watcher', phase: 'heartbeat', run: runCiWatcher },
+  { name: 'argus-notify', phase: 'heartbeat', run: runArgusNotifications },
+  { name: 'argus-heartbeat', phase: 'heartbeat', run: runArgusHeartbeat },
+  { name: 'cognitive-metrics', phase: 'heartbeat', run: runCognitiveMetrics },
+  { name: 'pr-ready', phase: 'heartbeat', run: runPrReadyFlag },
+  { name: 'inbox', phase: 'heartbeat', run: runInboxProcessor },
+  { name: 'agent-dispatch', phase: 'heartbeat', run: runAgentDispatch },
+  { name: 'consolidation', phase: 'heartbeat', run: runMemoryConsolidation },
+  { name: 'heartbeat', phase: 'heartbeat', run: (env) => runHeartbeat(env) },
+  { name: 'product-health', phase: 'heartbeat', run: runProductHealthSweep },
+  { name: 'self-improvement-housekeeping', phase: 'heartbeat', run: runSelfImprovementHousekeeping },
+  { name: 'entropy', phase: 'heartbeat', run: runEntropyDetection },
+  { name: 'social-engage', phase: 'heartbeat', run: runSocialEngagement },
+  // Cron phase
+  { name: 'issue-watcher', phase: 'cron', run: runIssueWatcher },
+  { name: 'board-sync', phase: 'cron', run: runBoardSync },
+  { name: 'argus-analytics', phase: 'cron', run: runArgusAnalytics },
+  { name: 'dev-activity', phase: 'cron', run: runDevActivity },
+  { name: 'feed-watcher', phase: 'cron', run: runFeedWatcher },
+  { name: 'cost-report', phase: 'cron', run: runCostReport },
+  { name: 'issue-proposer', phase: 'cron', run: runIssueProposer },
+  { name: 'self-improvement', phase: 'cron', run: runSelfImprovementAnalysis },
+  { name: 'goals', phase: 'cron', run: runGoalLoop },
+  { name: 'infra-compliance', phase: 'cron', run: runInfraComplianceCheck },
+  { name: 'content-drip', phase: 'cron', run: runContentDrip },
+  { name: 'roundtable', phase: 'cron', run: runRoundtableContentGeneration },
+  { name: 'dispatch', phase: 'cron', run: runDispatchContentGeneration },
+  { name: 'column', phase: 'cron', run: runColumnContentGeneration },
+  { name: 'reflection', phase: 'cron', run: runMemoryReflectionCycle },
+  { name: 'operator-log', phase: 'cron', run: runOperatorLogCycle },
+  { name: 'daily-digest', phase: 'cron', run: runDailyDigest },
+  { name: 'curiosity', phase: 'cron', run: runCuriosityCycle },
+  { name: 'conversation-facts', phase: 'cron', run: runConversationFactExtraction },
+  { name: 'dreaming', phase: 'cron', run: runDreamingCycle },
+];
+
+const CORE_TASK_BY_NAME = new Map(CORE_TASKS.map((t) => [t.name, t]));
+
+/** Names and phases of every core scheduled task, in cycle order. */
+export function listCoreScheduledTasks(): Array<{ name: string; phase: TaskKind }> {
+  return CORE_TASKS.map(({ name, phase }) => ({ name, phase }));
+}
+
+async function runCore(env: EdgeEnv, state: RunState, name: string): Promise<TaskRunResult> {
+  const task = CORE_TASK_BY_NAME.get(name);
+  if (!task) throw new Error(`unknown core scheduled task: ${name}`);
+  return runTask(env, state, task.name, task.phase, task.run);
 }
 
 // --- Heartbeat Phase ---
 // Runs every hour, never skipped. Cheap operations that share
 // context and maintain system awareness. These are the pulse.
 
-async function runHeartbeatPhase(env: EdgeEnv): Promise<void> {
+async function runHeartbeatPhase(env: EdgeEnv, state: RunState): Promise<void> {
   // Escalation runs first: bumps stale priorities, returns stale items for heartbeat
   let staleHighItems: import('./escalation.js').StaleHighItem[] = [];
   {
@@ -130,116 +223,195 @@ async function runHeartbeatPhase(env: EdgeEnv): Promise<void> {
   }
 
   // Awareness -- lightweight monitors, always run
-  await runTask(env, 'ci-watcher', 'heartbeat', runCiWatcher);
-  await runTask(env, 'argus-notify', 'heartbeat', runArgusNotifications);
-  await runTask(env, 'argus-heartbeat', 'heartbeat', runArgusHeartbeat);
-  await runTask(env, 'cognitive-metrics', 'heartbeat', runCognitiveMetrics);
-  await runTask(env, 'pr-ready', 'heartbeat', runPrReadyFlag);
+  await runCore(env, state, 'ci-watcher');
+  await runCore(env, state, 'argus-notify');
+  await runCore(env, state, 'argus-heartbeat');
+  await runCore(env, state, 'cognitive-metrics');
+  await runCore(env, state, 'pr-ready');
 
   // Agent inbox -- process unread messages from peer agents
-  await runTask(env, 'inbox', 'heartbeat', runInboxProcessor);
+  await runCore(env, state, 'inbox');
 
   // Agent dispatch -- proactively route work to CodeBeast, MARA, Sera
-  await runTask(env, 'agent-dispatch', 'heartbeat', runAgentDispatch);
+  await runCore(env, state, 'agent-dispatch');
 
   // Memory maintenance
-  await runTask(env, 'consolidation', 'heartbeat', runMemoryConsolidation);
-  await runTask(env, 'heartbeat', 'heartbeat', (e) => runHeartbeat(e, staleHighItems));
-  await runTask(env, 'product-health', 'heartbeat', runProductHealthSweep);
+  await runCore(env, state, 'consolidation');
+  await runTask(env, state, 'heartbeat', 'heartbeat', (e) => runHeartbeat(e, staleHighItems));
+  await runCore(env, state, 'product-health');
 
   // Housekeeping -- outcomes, task patterns, CRIX
-  await runTask(env, 'self-improvement-housekeeping', 'heartbeat', runSelfImprovementHousekeeping);
+  await runCore(env, state, 'self-improvement-housekeeping');
 
   // Entropy -- ghost tasks, stale agenda, dormant goals (6-hourly, self-gated)
-  await runTask(env, 'entropy', 'heartbeat', runEntropyDetection);
+  await runCore(env, state, 'entropy');
 
   // Social engagement -- like replies, follow back, reply to comments (6-hourly, self-gated)
-  await runTask(env, 'social-engage', 'heartbeat', runSocialEngagement);
+  await runCore(env, state, 'social-engage');
 }
 
 // --- Cron Phase ---
 // Time-gated, isolated tasks. Each has its own frequency and
 // internal time gate. These are the scheduled work.
 
-async function runCronPhase(env: EdgeEnv): Promise<void> {
+async function runCronPhase(env: EdgeEnv, state: RunState): Promise<void> {
   const hour = new Date().getUTCHours();
 
   // 2-hourly: issue watcher + board sync
   if (hour % 2 === 0) {
-    await runTask(env, 'issue-watcher', 'cron', runIssueWatcher);
-    await runTask(env, 'board-sync', 'cron', runBoardSync);
+    await runCore(env, state, 'issue-watcher');
+    await runCore(env, state, 'board-sync');
   }
 
   // Analytics + feeds + cost (internally time-gated)
-  await runTask(env, 'argus-analytics', 'cron', runArgusAnalytics);
-  await runTask(env, 'dev-activity', 'cron', runDevActivity);
-  await runTask(env, 'feed-watcher', 'cron', runFeedWatcher);
-  await runTask(env, 'cost-report', 'cron', runCostReport);
+  await runCore(env, state, 'argus-analytics');
+  await runCore(env, state, 'dev-activity');
+  await runCore(env, state, 'feed-watcher');
+  await runCore(env, state, 'cost-report');
 
   // Issue proposer — auto-file GitHub issues from detection systems (6-hourly, self-gated)
-  await runTask(env, 'issue-proposer', 'cron', runIssueProposer);
+  await runCore(env, state, 'issue-proposer');
 
   // Heavy tasks -- mutually exclusive to stay under 50 subrequest limit
   const isSelfImprovementHour = hour % 6 === 0;
 
   if (isSelfImprovementHour) {
-    await runTask(env, 'self-improvement', 'cron', runSelfImprovementAnalysis);
+    await runCore(env, state, 'self-improvement');
   } else {
-    await runTask(env, 'goals', 'cron', runGoalLoop);
+    await runCore(env, state, 'goals');
   }
 
   // Daily infra compliance + docs drift (runs at 05 UTC)
-  await runTask(env, 'infra-compliance', 'cron', runInfraComplianceCheck);
+  await runCore(env, state, 'infra-compliance');
 
   // Content drip -- publish scheduled social posts
-  await runTask(env, 'content-drip', 'cron', runContentDrip);
+  await runCore(env, state, 'content-drip');
 
   // Content generation -- time-guarded, won't fire most hours
-  await runTask(env, 'roundtable', 'cron', runRoundtableContentGeneration);
-  await runTask(env, 'dispatch', 'cron', runDispatchContentGeneration);
-  await runTask(env, 'column', 'cron', runColumnContentGeneration);
+  await runCore(env, state, 'roundtable');
+  await runCore(env, state, 'dispatch');
+  await runCore(env, state, 'column');
 
   // Introspection
-  await runTask(env, 'reflection', 'cron', runMemoryReflectionCycle);
-  await runTask(env, 'operator-log', 'cron', runOperatorLogCycle);
-  await runTask(env, 'daily-digest', 'cron', runDailyDigest);
+  await runCore(env, state, 'reflection');
+  await runCore(env, state, 'operator-log');
+  await runCore(env, state, 'daily-digest');
 
   // Curiosity -- daily, non-self-improvement hours only
   if (!isSelfImprovementHour) {
-    await runTask(env, 'curiosity', 'cron', runCuriosityCycle);
+    await runCore(env, state, 'curiosity');
   }
 
   // Conversation fact extraction -- 2-hourly, complements daily dreaming
-  await runTask(env, 'conversation-facts', 'cron', runConversationFactExtraction);
+  await runCore(env, state, 'conversation-facts');
 
   // Dreaming -- daily async reflection (self-gated via watermark)
-  await runTask(env, 'dreaming', 'cron', runDreamingCycle);
+  await runCore(env, state, 'dreaming');
 }
 
 // --- Main Entry Point ---
 
 export async function runScheduledTasks(env: EdgeEnv): Promise<void> {
   // Initialize per-run observability
-  errorTracker = new InMemoryErrorTracker();
-  try {
-    chainHead = await getChainHead(env.db);
-  } catch {
-    chainHead = null; // audit chain is best-effort
-  }
+  const state = await newRunState(env.db);
 
   // Heartbeat first -- cheap, always runs, maintains awareness
-  await runHeartbeatPhase(env);
+  await runHeartbeatPhase(env, state);
 
   // Cron second -- time-gated, isolated, may be heavy
-  await runCronPhase(env);
+  await runCronPhase(env, state);
 
   // End-of-cycle error summary
-  const stats = errorTracker.getErrorStats();
+  const stats = state.errorTracker.getErrorStats();
   if (stats.total > 0) {
     console.log(`[scheduler] Cycle errors: ${stats.total} (${Object.keys(stats.byType).length} types)`);
   }
+}
 
-  // Reset for next cycle
-  errorTracker = null;
-  chainHead = null;
+// --- Manual Runs (#80) ---
+
+/**
+ * Run one core scheduled task by name, now, outside the cron cycle.
+ *
+ * Skips the cycle's hour gates (issue-watcher's 2-hourly slot, the
+ * goals/self-improvement split, curiosity's hours) but not a task's own
+ * internal gates. Records a task_runs row and an audit-chain entry exactly
+ * like a cycle run. Returns null for an unknown name. A task that throws
+ * resolves with status 'error'; it never rejects.
+ */
+export async function runScheduledTask(env: EdgeEnv, name: string): Promise<TaskRunResult | null> {
+  const task = CORE_TASK_BY_NAME.get(name);
+  if (!task) return null;
+  const state = await newRunState(env.db);
+  return runTask(env, state, task.name, task.phase, task.run);
+}
+
+/** The parts of an extension task (core.ts ScheduledTaskPlugin) the runner needs. */
+export interface ExtensionScheduledTask {
+  name: string;
+  phase: TaskKind;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  run: (env: any) => Promise<void>;
+}
+
+/**
+ * Run one extension task and record its task_runs row. No audit-chain entry:
+ * extension tasks never had one. Used by createAegisApp's cycle and manual runs.
+ */
+export async function runExtensionTask(env: EdgeEnv, task: ExtensionScheduledTask): Promise<TaskRunResult> {
+  const start = Date.now();
+  try {
+    await task.run(env);
+    const durationMs = Date.now() - start;
+    await env.db.prepare(
+      'INSERT INTO task_runs (task_name, status, duration_ms) VALUES (?, ?, ?)',
+    ).bind(task.name, 'ok', durationMs).run().catch(() => {});
+    return { name: task.name, status: 'ok', durationMs };
+  } catch (err) {
+    const durationMs = Date.now() - start;
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[ext:${task.phase}] ${task.name} failed:`, msg);
+    await env.db.prepare(
+      'INSERT INTO task_runs (task_name, status, duration_ms, error_message) VALUES (?, ?, ?, ?)',
+    ).bind(task.name, 'error', durationMs, msg).run().catch(() => {});
+    return { name: task.name, status: 'error', durationMs, error: msg };
+  }
+}
+
+export type ScheduledTaskSource = 'core' | 'extension';
+
+export type NamedTaskRun =
+  | { kind: 'ran'; source: ScheduledTaskSource; result: TaskRunResult }
+  | { kind: 'unknown' }
+  | { kind: 'ambiguous' };
+
+/**
+ * Run a core or extension task by name. A name registered more than once
+ * (core and extension, or two extensions) is refused as ambiguous rather than
+ * silently picking one.
+ */
+export async function runNamedScheduledTask(
+  env: EdgeEnv,
+  name: string,
+  extensionTasks: readonly ExtensionScheduledTask[] = [],
+): Promise<NamedTaskRun> {
+  const ext = extensionTasks.filter((t) => t.name === name);
+  const core = CORE_TASK_BY_NAME.get(name);
+  if ((core ? 1 : 0) + ext.length > 1) return { kind: 'ambiguous' };
+  if (core) {
+    const state = await newRunState(env.db);
+    return { kind: 'ran', source: 'core', result: await runTask(env, state, core.name, core.phase, core.run) };
+  }
+  if (ext.length === 1) return { kind: 'ran', source: 'extension', result: await runExtensionTask(env, ext[0]) };
+  return { kind: 'unknown' };
+}
+
+/** Every runnable task: core first (cycle order), then extensions. */
+export function listScheduledTasks(
+  extensionTasks: readonly ExtensionScheduledTask[] = [],
+): Array<{ name: string; phase: TaskKind; source: ScheduledTaskSource }> {
+  return [
+    ...listCoreScheduledTasks().map((t) => ({ ...t, source: 'core' as const })),
+    ...extensionTasks.map((t) => ({ name: t.name, phase: t.phase, source: 'extension' as const })),
+  ];
 }
