@@ -153,9 +153,11 @@ export async function validateInsight(
     transitioned = true;
   }
 
-  await db.prepare(
-    'UPDATE memory SET validation_stage = ?, validators = ? WHERE id = ?'
-  ).bind(newStage, JSON.stringify(validators), row.id).run();
+  // Guarded on the stage read above, so a concurrent refute isn't written back over.
+  const confirmedWrite = await db.prepare(
+    'UPDATE memory SET validation_stage = ?, validators = ? WHERE id = ? AND validation_stage = ?'
+  ).bind(newStage, JSON.stringify(validators), row.id, row.validation_stage).run();
+  if (!confirmedWrite.meta?.changes) return { stage: row.validation_stage, transitioned: false };
 
   return { stage: newStage, transitioned };
 }

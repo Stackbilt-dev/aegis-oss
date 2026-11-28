@@ -201,6 +201,16 @@ describe('validateInsight', () => {
     expect(result.transitioned).toBe(true);
   });
 
+  it('a confirmation that loses a race with a refute does not write the stage back', async () => {
+    const db = createMockDb({
+      firstResults: [{ id: 1, validation_stage: 'candidate', validators: '[]', fact: 'test' }],
+      runResults: [{ success: true, meta: { changes: 0 } }],
+    });
+    const result = await validateInsight(db, 'abc123', 'img-forge', true);
+    expect(result).toEqual({ stage: 'candidate', transitioned: false });
+    expect(db._queries[1].sql).toContain('AND validation_stage = ?');
+  });
+
   it('promotes candidate→validated on first confirmation', async () => {
     const db = createMockDb({
       firstResults: [{ id: 1, validation_stage: 'candidate', validators: '[]', fact: 'test' }],

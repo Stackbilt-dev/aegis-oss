@@ -198,6 +198,13 @@ ccTasks.post('/api/cc-tasks/:id/complete', bodyLimit({ maxSize: CC_TASKS_BODY_LI
     .bind(taskId).first<{ status: string }>();
   if (!before) return c.json({ error: 'Task not found' }, 404);
   if (TERMINAL_STATES.includes(before.status)) {
+    // A task cancelled while it ran stays cancelled, but keeps the link to a PR
+    // the run opened, so the work isn't lost.
+    if (before.status === 'cancelled' && body.pr_url) {
+      await c.env.DB.prepare(
+        "UPDATE cc_tasks SET pr_url = ?, branch = COALESCE(?, branch) WHERE id = ? AND status = 'cancelled' AND pr_url IS NULL",
+      ).bind(body.pr_url, body.branch ?? null, taskId).run();
+    }
     return c.json({ error: `Task is already ${before.status}` }, 409);
   }
   const preflight = parseTaskPreflight(body.preflight ?? null);

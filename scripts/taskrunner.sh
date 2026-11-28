@@ -142,7 +142,7 @@ preflight = os.environ.get("PREFLIGHT", "")
 if preflight:
     payload["preflight"] = json.loads(preflight)
 print(json.dumps(payload))
-' | aegis_api POST "/api/cc-tasks/${task_id}/start" -d @-
+' | aegis_api POST "/api/cc-tasks/${task_id}/start" -d @- -o /dev/null -w '%{http_code}'
 }
 
 mark_completed() {
@@ -542,8 +542,24 @@ execute_task() {
   local session_id
   session_id=$(python3 -c 'import uuid; print(str(uuid.uuid4()))')
 
-  # Mark as running
-  mark_started "$task_id" "$session_id"
+  # Mark as running. /next claims nothing, so another runner may have started
+  # this task already, or it was cancelled or isn't approved: the API refuses
+  # with 404/409, and then this runner must not run it or report on it -- a
+  # spurious result here would be the task's final one. With no HTTP answer
+  # at all (network), carry on: /complete still accepts a pending task.
+  local start_code
+  start_code=$(mark_started "$task_id" "$session_id")
+  case "$start_code" in
+    2??) ;;
+    404|409)
+      log "└─ /start refused (HTTP ${start_code}): taken by another runner, cancelled, or not approved. Skipping."
+      finish_task_attempt
+      return 0
+      ;;
+    *)
+      log "│  /start returned ${start_code:-no response}; continuing"
+      ;;
+  esac
 
   # Acquire per-repo lock to prevent concurrent agents on the same repo
   local repo_hash

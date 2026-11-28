@@ -144,6 +144,15 @@ describe('cc-tasks routes enforce the CCTask contract', () => {
     expect(status('dep')).toBe('pending');
   });
 
+  it('a cancelled task keeps the PR link a late /complete reports, and stays cancelled', async () => {
+    fresh();
+    insert('c2', { authority: 'operator', status: 'cancelled' });
+    const res = await post('/api/cc-tasks/c2/complete', { status: 'completed', pr_url: 'https://github.com/o/r/pull/7', branch: 'auto/c2' });
+    expect(res.status).toBe(409);
+    expect(db.raw.prepare('SELECT status, pr_url, branch FROM cc_tasks WHERE id = ?').get('c2'))
+      .toEqual({ status: 'cancelled', pr_url: 'https://github.com/o/r/pull/7', branch: 'auto/c2' });
+  });
+
   it('completes a running task, and still completes a pending one (a lost /start must not cause a re-run)', async () => {
     fresh();
     insert('r2', { authority: 'operator', status: 'running' });
