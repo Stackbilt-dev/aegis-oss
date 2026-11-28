@@ -670,3 +670,32 @@ CREATE TABLE IF NOT EXISTS agent_timers (
 
 CREATE INDEX IF NOT EXISTS idx_agent_timers_due ON agent_timers(status, due_at);
 CREATE INDEX IF NOT EXISTS idx_agent_timers_principal ON agent_timers(principal, created_by, status);
+
+-- Deferred approvals (aegis-oss#100 step 2, src/kernel/approvals.ts). One row per
+-- tool call a run asked the operator to approve; the decision and the call's
+-- outcome come back to the agent as agent_events rows (source 'approval').
+CREATE TABLE IF NOT EXISTS agent_approvals (
+  id TEXT PRIMARY KEY,                           -- the token the decision quotes
+  principal TEXT NOT NULL DEFAULT 'operator',
+  event_id TEXT NOT NULL,                        -- agent_events row whose run asked (parked as 'deferred')
+  run_id TEXT,
+  request_key TEXT NOT NULL,                     -- dedup within the event (default: hash of tool + input)
+  tool_name TEXT NOT NULL,
+  tool_input TEXT NOT NULL DEFAULT '{}',         -- JSON; the only input the approved call ever gets
+  summary TEXT NOT NULL,
+  agenda_id INTEGER,                             -- notification row in agent_agenda
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'executing', 'executed', 'failed', 'denied', 'expired')),
+  decided_by TEXT,
+  decided_at TEXT,
+  note TEXT,
+  expires_at TEXT NOT NULL,                      -- ISO-8601; compared as text
+  result TEXT,                                   -- JSON result of the executed call
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (principal, event_id, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_approvals_status ON agent_approvals(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_agent_approvals_principal ON agent_approvals(principal, status, created_at);

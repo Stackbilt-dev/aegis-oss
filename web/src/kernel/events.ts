@@ -357,8 +357,9 @@ export async function failEvent(db: D1Database, id: string, claimId: string, err
 /**
  * Park a claimed event while the run waits on something outside it, such as
  * an operator approval. The answer arrives as a new event; the parked one
- * stays as the record, with its reason in defer_reason. Resuming is #100
- * step 2. Returns false if this claim no longer holds it.
+ * stays as the record, with its reason in defer_reason. For approvals
+ * (kernel/approvals.ts) the decision moves it to 'done' and the outcome
+ * arrives as a 'tool_result' event. Returns false if this claim no longer holds it.
  */
 export async function deferEvent(db: D1Database, id: string, claimId: string, opts: { runId?: string; reason?: string; now?: Date } = {}): Promise<boolean> {
   return settle(db,
