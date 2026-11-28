@@ -15,7 +15,7 @@ import type { KernelIntent, DispatchResult, Executor, CognitiveState } from './k
 import type { OperatorConfig, Product, SelfModel } from './operator/types.js';
 import { setOperatorConfig } from './operator/index.js';
 import { bearerAuth } from './auth.js';
-import { runScheduledTasks, runExtensionTask, runNamedScheduledTask, type NamedTaskRun } from './kernel/scheduled/index.js';
+import { assertEventTasks, runScheduledTasks, runExtensionTask, runNamedScheduledTask, type NamedTaskRun } from './kernel/scheduled/index.js';
 
 // Core route modules
 import { health, setAppVersion } from './routes/health.js';
@@ -120,6 +120,14 @@ export interface AegisAppConfig {
   /** Additional scheduled tasks to register alongside core tasks */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   scheduledTasks?: ScheduledTaskPlugin<any>[];
+
+  /**
+   * Core scheduled tasks the hourly cycle skips because events run them
+   * instead (#100 step 5; see kernel/scheduled-events). Listing a task only
+   * stops the cycle running it, so set up its timer or forwarder too. Default
+   * none. Unknown names, 'escalation' and 'heartbeat' throw. Manual runs still work.
+   */
+  eventTasks?: readonly string[];
 
   /**
    * The env builder your `scheduled` handler uses. When set, createAegisApp
@@ -254,10 +262,11 @@ export function createAegisApp(config: AegisAppConfig): AegisApp {
 
   // ── Scheduled task composition ──
   const extensionTasks = config.scheduledTasks ?? [];
+  const eventTasks = [...assertEventTasks(config.eventTasks ?? [])];
 
   async function runScheduled(env: EdgeEnv): Promise<void> {
     // Core scheduled tasks (heartbeat + cron phases)
-    await runScheduledTasks(env);
+    await runScheduledTasks(env, { eventTasks });
 
     // Extension scheduled tasks
     const hour = new Date().getUTCHours();

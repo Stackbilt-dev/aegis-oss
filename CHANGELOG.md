@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- **Scheduled tasks and agent messages as events (`@stackbilt/aegis-core/kernel/scheduled-events`, #100 step 5).** Opt-in: without it, every task still runs in the hourly cycle.
+  - **Tasks:** `withScheduledEvents({ env, tasks }, handler)` runs the core tasks you list when their timers fire. Only `system` and `operator` timers can start one. `createAegisApp({ eventTasks })` and `runScheduledTasks(env, { eventTasks })` make the cycle skip them. `escalation` and `heartbeat` must stay in the cycle.
+  - **Agent messages:** `createInboxForwardTask` turns each unread `agent_inbox` message into an event, with retries. Core still doesn't create that table.
+  - **Inbox replies (also in the hourly `inbox` task):** a reply is now saved together with marking its message as read, and only if it's still unread, so it can't be sent twice. See [docs/agent-events.md](docs/agent-events.md#scheduled-tasks-and-agent-messages).
 - **Outbox for the always-on run model (`@stackbilt/aegis-core/kernel/outbox`, #100 step 3).** Runs queue messages instead of sending them, and a dispatcher sends them.
   - **Outcomes:** `withOutbox({ db }, handler)` adds `ctx.outbox.send()` and records one outcome per run in `agent_runs`: `send`, `silent` (the default) or `ask`. Messages and outcome commit together. A run that lost its claim queues nothing, and a re-run doesn't repeat messages an earlier run queued for the same event.
   - **Dispatcher:** `dispatchOutbox` and `createOutboxDispatchTask` handle `sendAfter`, rate limits per principal and channel, quiet hours, digests of low-priority messages, and retries with backoff. A message that fails for good gets a `[MESSAGE FAILED]` agenda item. Delivery is at least once, with the same idempotency key on every attempt.

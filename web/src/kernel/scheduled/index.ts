@@ -64,6 +64,8 @@ interface RunState {
   errorTracker: InMemoryErrorTracker;
   // Audit chain head -- loaded once per run, updated after each task
   chainHead: string | null;
+  // Core tasks this cycle skips because events run them (#100 step 5)
+  skip?: ReadonlySet<string>;
 }
 
 async function newRunState(db: D1Database): Promise<RunState> {
@@ -207,9 +209,23 @@ export function listCoreScheduledTasks(): Array<{ name: string; phase: TaskKind 
   return CORE_TASKS.map(({ name, phase }) => ({ name, phase }));
 }
 
-async function runCore(env: EdgeEnv, state: RunState, name: string): Promise<TaskRunResult> {
+// escalation hands its stale items to heartbeat in memory, so the two only
+// work together, in the cycle.
+const CYCLE_ONLY_TASKS = new Set(['escalation', 'heartbeat']);
+
+/** Check a list of core tasks to run from events instead of the cycle. Throws on a name that can't be. */
+export function assertEventTasks(names: readonly string[]): ReadonlySet<string> {
+  for (const name of names) {
+    if (!CORE_TASK_BY_NAME.has(name)) throw new Error(`unknown core scheduled task: ${name}`);
+    if (CYCLE_ONLY_TASKS.has(name)) throw new Error(`${name} can only run in the scheduled cycle`);
+  }
+  return new Set(names);
+}
+
+async function runCore(env: EdgeEnv, state: RunState, name: string): Promise<TaskRunResult | null> {
   const task = CORE_TASK_BY_NAME.get(name);
   if (!task) throw new Error(`unknown core scheduled task: ${name}`);
+  if (state.skip?.has(name)) return null;
   return runTask(env, state, task.name, task.phase, task.run);
 }
 
@@ -321,9 +337,17 @@ async function runCronPhase(env: EdgeEnv, state: RunState): Promise<void> {
 
 // --- Main Entry Point ---
 
-export async function runScheduledTasks(env: EdgeEnv): Promise<void> {
+/**
+ * Run one cron cycle. `eventTasks` are core tasks to skip because events run
+ * them instead (see kernel/scheduled-events.ts). Default none.
+ */
+export async function runScheduledTasks(
+  env: EdgeEnv,
+  opts: { eventTasks?: readonly string[] } = {},
+): Promise<void> {
+  const skip = assertEventTasks(opts.eventTasks ?? []);
   // Initialize per-run observability
-  const state = await newRunState(env.db);
+  const state: RunState = { ...await newRunState(env.db), skip };
 
   // Heartbeat first -- cheap, always runs, maintains awareness
   await runHeartbeatPhase(env, state);
