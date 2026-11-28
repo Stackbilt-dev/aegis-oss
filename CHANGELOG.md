@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- **Deferred approvals for the always-on run model (`@stackbilt/aegis-core/kernel/approvals`, #100 step 2).** A run can ask the operator to approve one tool call. On approval, core runs that call, at most once and with exactly the stored input. The outcome comes back to the agent as a `tool_result` inbox event that a fresh run handles. The session doesn't resume mid-loop.
+  - **API:** `requestApproval` and `approvalOutcome` park the asking event as `deferred`. `decideApproval` decides a token once; a reused, unknown or expired token is refused. `withApprovals({ db, tools }, handler)` runs approved calls. `expireApprovals` and `createApprovalExpiryTask` expire overdue requests.
+  - **Operator surfaces:** `createApprovalRoutes({ notify })` (`./routes/approvals`) provides `GET /api/approvals` and `POST /api/approvals/:token/approve|deny`. `APPROVAL_OPERATOR_TOOLS` and `handleApprovalOperatorTool` are the MCP equivalents.
+  - **Results:** every request ends in exactly one `tool_result` event: `executed`, `failed`, `denied` or `expired`. This relies on the expiry sweep, which also finishes approved requests whose approval event failed for good.
+  - **Agenda:** each request writes an `[APPROVAL NEEDED]` agenda item. It is only a notification; resolving or dismissing it approves nothing.
+  - **Opt-in:** nothing is mounted or wired by default.
+  - **Migration:** the new table is in `schema.sql`; existing databases need `migrations/0007_agent_approvals.sql`. See [docs/agent-events.md#approvals](docs/agent-events.md#approvals).
 - **Contract invariants and state machines are enforced where the data is written (#75).** The new `contracts/enforce.ts` provides `enforceInvariants(contract, operation, entity)`, which throws a `ContractViolationError` that names each broken invariant, along with `invariantViolations()`. It also provides `sourceStates()`, `terminalStates()`, `sqlIn()` and `sqlNotIn()`, which build `UPDATE` guards from a contract's state machine, so a concurrent write can't slip between a read and the write. They are applied to all four `defineContract` domains:
   - **CCTask:**
     - `POST /api/cc-tasks/:id/start` now returns 404 for an unknown task. It returns 409 for a task that isn't pending, or for an unapproved `proposed` task, with `{ error: 'contract_violation', violations: [{ invariant: 'proposed_task_needs_approval', … }] }`. It used to mark any pending task running and always answered 200.

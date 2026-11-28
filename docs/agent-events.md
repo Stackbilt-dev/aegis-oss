@@ -134,10 +134,61 @@ A lost notify (for example, the Worker failing between the insert and the notify
   - The tools aren't added to any context by default; give them to the runs that should have them.
 - Existing databases need `migrations/0006_agent_timers.sql`.
 
+## Approvals
+
+`@stackbilt/aegis-core/kernel/approvals` (step 2). When a run wants to make a tool call it may not make on its own, the call waits for the operator. What waits is the **single tool call, not the session**. On approval, core runs that one call with the stored input and puts the outcome in the inbox as a `tool_result` event. A fresh run then handles that event. Nothing resumes mid-loop.
+
+```ts
+import { requestApproval, approvalOutcome, withApprovals } from '@stackbilt/aegis-core/kernel/approvals';
+import type { RunOutcome } from '@stackbilt/aegis-core/kernel/runner';
+
+export const AgentRunnerDO = createAgentRunnerDO<Env>({
+  handle: withApprovals(
+    { db: (env) => env.DB, tools: { merge_pr: async (input, ctx, env) => mergePr(env, input) } },
+    async (events, ctx, env) => {
+      const outcomes: Record<string, RunOutcome> = {};
+      for (const event of events) {
+        outcomes[event.id] = { status: 'done' };
+        if (event.source === 'approval' && event.kind === 'tool_result') { /* event.payload.tool_result: { status, result | error, tool, input, note } */ continue; }
+        // ... when the agent wants a gated call while handling this event:
+        const req = await requestApproval(env.DB, { eventId: event.id, principal: ctx.principal, runId: ctx.runId,
+          tool: { name: 'merge_pr', input: { repo, pr } }, summary: `Merge ${repo}#${pr}: CI green, 2 approvals` });
+        outcomes[event.id] = approvalOutcome(req); // 'deferred' while pending; 'done' if a retry finds it already decided
+      }
+      return outcomes;
+    }),
+});
+```
+
+1. **Ask.** `requestApproval` stores the exact tool name and input under a new token, and writes an `[APPROVAL NEEDED]` agenda item. The event must be `claimed`, meaning a run holds it. Which claim holds it isn't checked.
+   - `approvalOutcome` parks the event as `deferred`.
+   - A retried run that asks for the same call on the same event gets the same token back (`duplicate: true`, with its current `status`). If that request was already decided or expired, `approvalOutcome` returns `done`: the result is already on its way as a `tool_result` event, so there's nothing to wait for.
+   - Reusing an explicit `requestKey` for a different call on the same event throws.
+   - An event that asks for several calls stays `deferred` until none of its approvals is pending. Each call still produces its own `tool_result` event.
+   - A request stays `pending` until it is decided or expires, even if its event later settles without it (for example, a retry that chose not to ask again). Approving it then still runs the call.
+2. **Decide.** `decideApproval(db, token, { decision: 'approve' | 'deny', note })` is the only way to decide. It's used by the operator routes (`createApprovalRoutes`: `GET /api/approvals`, `POST /api/approvals/:token/approve|deny`) and the MCP tools (`APPROVAL_OPERATOR_TOOLS`, `handleApprovalOperatorTool`). The decision, the event it produces and closing the asking event commit in one `db.batch()`. Closing moves the event from `deferred` to `done` once none of its approvals are pending, and only if it was deferred for an approval.
+   - A token decides once. A reused token gets `already_decided` (409), an unknown one `not_found` (404), and one past `expires_at` (default 7 days, at most 30) gets `expired` (410). None of them changes anything, except that an expired request is marked `expired` and gets its refusal.
+   - Approve enqueues an `approval` event. Deny enqueues the refusal directly as the `tool_result` event (`status: 'denied'`), and nothing runs.
+3. **Run the call.** `withApprovals` wraps your handler. It takes `approval` events out of the batch and runs the stored call with your executor for that tool name. It only ever uses the stored input, never anything in the event. Your handler gets every other event, including `tool_result`.
+   - **At most once.** The approval moves `approved` → `executing` before the call. If the run dies mid-call, the retry finds `executing`, does not call the tool again, and reports `failed` with "outcome unknown". If the first call does finish later, its result or error is still added to the approval row for the operator, but the agent has already been told "outcome unknown".
+   - A tool that throws, or has no executor in `tools`, ends as `failed` with the error.
+   - The `approval` and `tool_result` events this module enqueues get 20 attempts, not the inbox default of 3.
+4. **Result.** Every request ends in exactly one `tool_result` event (`source = 'approval'`, `sourceId = "<token>:result"`), with `status` `executed`, `failed`, `denied` or `expired`. An approval event can still fail for good, for example when its last attempt dies mid-call. When that happens, the sweep below finishes the request as `failed`: "outcome unknown" if the call had started, "did not run" otherwise. That case relies on the sweep running.
+
+**Sweep.** Run `expireApprovals()` regularly, or add `createApprovalExpiryTask({ notify })` to `createAegisApp({ scheduledTasks })`.
+- It expires overdue requests and sends each one's refusal. Without it, a request expires only when someone tries to decide it, and `GET /api/approvals` keeps listing it as `pending` until then; check `expiresAt`.
+- It also finishes approved requests whose approval event failed for good.
+
+**The agenda item is only a notification.** Resolving or dismissing it, by hand, through the agent's agenda tool or through dreaming's agenda triage, never approves anything. It doesn't use the `[PROPOSED ACTION]` prefix, so it isn't offered as "approve N" in chat. Never give the operator routes or tools to an agent: an agent that can call them can approve its own requests.
+
+**Notify.** Pass `notify` to `createApprovalRoutes` (e.g. `(env, p) => notifyRunner(env.AGENT_RUNNER, p)`) so the decision is handled at once. Otherwise it waits for the runner's next wake-up (see [Safety net](#safety-net)).
+
+Nothing in core asks for approvals or runs approved calls until you wire `withApprovals` and the routes in. Existing databases need `migrations/0007_agent_approvals.sql`.
+
 ## Not yet
 
 - Folding events that arrive mid-run into the current run, or interrupting it
-- Resuming deferred events from approvals (step 2)
+- Resuming a session mid-loop after an approval. By design, approvals resume at the tool call (see [Approvals](#approvals)).
 - The outbox (step 3)
 - Moving `inbox-processor` and scheduled plugins onto events and timers (step 5)
 - Pruning old `done`/`failed` rows, and finished timers
