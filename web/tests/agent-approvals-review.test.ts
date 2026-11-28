@@ -113,7 +113,48 @@ describe('every request ends in one tool_result', () => {
   });
 });
 
+describe('a lost approved → executing race', () => {
+  it('the loser retries instead of settling, so a winner that dies is still reported', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const merge = vi.fn(async () => 'ok');
+    const token = await approved(db);
+    // Another run (that lost its lease) wins the compare-and-set right before ours, then dies mid-call.
+    const racing = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'prepare') return (sql: string) => {
+          if (sql.includes("SET status = 'executing'")) target.raw.prepare("UPDATE agent_approvals SET status = 'executing' WHERE id = ?").run(token);
+          return target.prepare(sql);
+        };
+        return Reflect.get(target, prop);
+      },
+    }) as DB;
+    const first = await runUntilIdle(racing, withApprovals({ db: () => racing, tools: { merge_pr: merge } }, async () => undefined));
+    expect(first.runs[0]).toMatchObject({ retried: 1, done: 0 });
+    expect(merge).not.toHaveBeenCalled();
+    makeReady(db);
+    await runUntilIdle(db, withApprovals({ db: () => db, tools: { merge_pr: merge } }, async () => undefined));
+    expect(merge).not.toHaveBeenCalled();
+    expect(results(db)).toEqual([expect.objectContaining({ status: 'failed', error: expect.stringMatching(/outcome unknown/) })]);
+  });
+});
+
 describe('a late result', () => {
+  it('a call that throws after its run lost the lease keeps its error on the row', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const token = await approved(db, 'slow');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const handler = withApprovals({ db: () => db, tools: { slow: async () => { await gate; throw new Error('merge conflict'); } } }, async () => undefined);
+    const first = runUntilIdle(db, handler, { leaseMs: 50 });
+    await new Promise((r) => setTimeout(r, 20));
+    db.raw.prepare("UPDATE agent_events SET lease_until = '2000-01-01T00:00:00.000Z' WHERE kind = 'approval'").run();
+    await runUntilIdle(db, handler);
+    release();
+    await first;
+    expect((await getApproval(db, token))?.error).toMatch(/outcome unknown.*later failed: merge conflict/);
+    expect(results(db)).toHaveLength(1);
+  });
+
   it('a call that returns after its run lost the lease keeps its real result on the row', async () => {
     const db = createSqliteD1(SCHEMA);
     const token = await approved(db, 'slow');

@@ -217,8 +217,11 @@ function insertEventIf(
 ): D1PreparedStatement {
   let payload = JSON.stringify(ev.payload);
   if (new TextEncoder().encode(payload).length > MAX_EVENT_PAYLOAD_BYTES) {
-    // Only reachable through a huge result; the tool_result shape keeps the rest.
-    payload = JSON.stringify({ ...(ev.payload as Record<string, unknown>), truncated: true });
+    // Defensive: input and result are each capped well under the event limit.
+    const p = ev.payload as { tool_result?: Record<string, unknown> };
+    payload = p.tool_result
+      ? JSON.stringify({ tool_result: { ...p.tool_result, input: '[truncated]', result: '[truncated; see the approval row]', truncated: true } })
+      : JSON.stringify({ truncated: true });
   }
   return db.prepare(
     `INSERT INTO agent_events (id, principal, source, source_id, kind, payload, status, attempts, max_attempts, available_at, created_at, updated_at)
@@ -556,7 +559,7 @@ async function finish(db: D1Database, row: ApprovalRow, from: ApprovalStatus, ou
     }
   }
   const result = resultJson == null ? undefined : JSON.parse(resultJson);
-  const results = await db.batch([
+  const statements = () => [
     db.prepare(
       `UPDATE agent_approvals SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status = ?`,
     ).bind(outcome.status, resultJson, error, ts, row.id, from),
@@ -568,16 +571,24 @@ async function finish(db: D1Database, row: ApprovalRow, from: ApprovalStatus, ou
       }),
       token: row.id, guardStatus: outcome.status, now: ts,
     }),
-  ]);
+  ];
+  let results: D1Result[];
+  try {
+    results = await db.batch(statements());
+  } catch {
+    // One retry: after a call has run, losing its result to a transient D1
+    // error would turn a known outcome into "outcome unknown".
+    results = await db.batch(statements());
+  }
   const changed = (results[0]?.meta?.changes ?? 0) > 0;
-  if (!changed && from === 'executing' && resultJson != null) {
+  if (!changed && from === 'executing') {
     // A newer run already reported "outcome unknown" (this run lost its lease
-    // mid-call). The agent got that answer; keep the real result on the row
+    // mid-call). The agent got that answer; keep the real outcome on the row
     // for the operator.
     await db.prepare(
-      `UPDATE agent_approvals SET result = ?, error = COALESCE(error, '') || ' (the call later returned; see result)', updated_at = ?
-        WHERE id = ? AND status = 'failed' AND result IS NULL`,
-    ).bind(resultJson, ts, row.id).run();
+      `UPDATE agent_approvals SET result = ?, error = COALESCE(error, '') || ?, updated_at = ?
+        WHERE id = ? AND status = 'failed' AND result IS NULL AND error NOT LIKE '%(the call later %'`,
+    ).bind(resultJson, resultJson != null ? ' (the call later returned; see result)' : ` (the call later failed: ${(error ?? 'unknown').slice(0, 300)})`, ts, row.id).run();
   }
   return changed;
 }
@@ -614,7 +625,12 @@ async function executeApproval<A extends unknown[]>(
   const claimed = await db.prepare(
     "UPDATE agent_approvals SET status = 'executing', updated_at = ? WHERE id = ? AND status = 'approved'",
   ).bind(new Date().toISOString(), row.id).run();
-  if ((claimed.meta?.changes ?? 0) === 0) return { status: 'done' }; // another run took it
+  if ((claimed.meta?.changes ?? 0) === 0) {
+    // Another run (one that lost its lease) moved it first. Don't settle the
+    // event as done: if that run dies mid-call nothing would ever report. The
+    // retry finds 'executing' (reports outcome unknown) or a finished row.
+    return { status: 'retry', error: 'another run started this approved call; checking again' };
+  }
   row = { ...row, status: 'executing' };
 
   let outcome: { status: 'executed' | 'failed'; result?: unknown; error?: string };
@@ -725,6 +741,9 @@ export async function handleApprovalOperatorTool(
   try {
     if (name === 'list_approvals') {
       const status = typeof input.status === 'string' ? input.status as ApprovalStatus : 'pending';
+      if (!['pending', 'approved', 'executing', 'executed', 'failed', 'denied', 'expired'].includes(status)) {
+        return { text: `Error: unknown status ${status}.`, isError: true };
+      }
       const principal = typeof input.principal === 'string' ? input.principal : undefined;
       const list = await listApprovals(db, { status, principal });
       if (list.length === 0) return { text: `No ${status} approvals.` };
