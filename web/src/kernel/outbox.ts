@@ -161,12 +161,13 @@ function validateMessage(events: AgentEvent[], input: SendInput): BufferedMessag
 /**
  * Run a handler with a buffering outbox, without touching a database. Shared
  * by withOutbox() and evaluateOutbox(), so an eval applies the same rules.
- * `messages` excludes messages for events that will be retried.
+ * `messages` excludes messages for events that will be retried. Pass `buffer`
+ * to see what was sent even when the handler throws.
  */
 export async function collectRun<A extends unknown[]>(
   handler: OutboxHandler<A>, events: AgentEvent[], ctx: RunContext, args: A,
+  buffer: BufferedMessage[] = [],
 ): Promise<{ outcomes: Map<string, RunOutcome>; messages: BufferedMessage[]; requested: number; askedEventIds: string[] }> {
-  const buffer: BufferedMessage[] = [];
   let open = true;
   const outbox: RunOutbox = {
     send(message) {
@@ -216,11 +217,12 @@ export function withOutbox<A extends unknown[]>(
         ).bind(ctx.runId, principal, events.length, requested, errorText(error), new Date().toISOString()).run();
       } catch { /* the original error matters more */ }
     };
+    const buffer: BufferedMessage[] = [];
     let run: Awaited<ReturnType<typeof collectRun>>;
     try {
-      run = await collectRun(inner, events, ctx, args);
+      run = await collectRun(inner, events, ctx, args, buffer);
     } catch (error) {
-      await recordError(error, 0);
+      await recordError(error, buffer.length);
       throw error;
     }
 
@@ -317,7 +319,7 @@ export interface OutboxChannel {
 
 export interface DispatchOptions {
   channels: Record<string, OutboxChannel>;
-  /** Max send attempts per call, 1–500. Default 50. Each makes about four D1 calls plus the send; stay under your plan's per-invocation limits. */
+  /** Max send attempts per call, 1–500. Default 50. Each makes about four D1 calls (six with digests) plus the send; stay under your plan's per-invocation limits. */
   limit?: number;
   /** Don't start another send after this. Default 60 s. */
   maxDurationMs?: number;
@@ -383,47 +385,59 @@ export function inQuietHours(quiet: NonNullable<OutboxChannel['quietHours']>, at
     : hour >= quiet.start || hour < quiet.end;
 }
 
+/** A low-priority message a digest can still take. Binds: principal, channel, now. */
+const FOLDABLE = "principal = ? AND channel = ? AND status = 'pending' AND priority = 'low' AND attempts = 0 AND send_after <= ?";
+
 /**
- * Fold ready low-priority messages into one normal-priority digest per
- * recipient. Returns how many were folded. Never skips a fold (say, at the
- * rate limit or while an older digest is unsent): claimNext would then send
- * those messages one by one, and a message already tried can't be folded.
+ * Fold up to MAX_DIGEST_PARTS ready low-priority messages to one recipient into
+ * a normal-priority digest. Returns how many were folded. Called before each
+ * claim, so the work is bounded by the send limit. claimNext holds back
+ * whatever is still waiting to be folded.
  */
-async function foldDigests(db: D1Database, principal: string, channel: string, now: string): Promise<number> {
-  const ready = `principal = ? AND channel = ? AND status = 'pending' AND priority = 'low' AND attempts = 0 AND send_after <= ?`;
-  const { results } = await db.prepare(
-    `SELECT recipient FROM agent_outbox WHERE ${ready} GROUP BY recipient HAVING COUNT(*) >= 2`,
-  ).bind(principal, channel, now).all<{ recipient: string }>();
-  let folded = 0;
-  for (const { recipient } of results ?? []) {
-    const digestId = crypto.randomUUID();
-    // Both or neither. The digest's text is built from the rows this batch
-    // marked, so a concurrent fold can't put a message in two digests. The
-    // count is checked again here, since another dispatcher may have just run.
-    const [marked] = await db.batch([
-      db.prepare(
-        `UPDATE agent_outbox SET status = 'folded', digest_id = ?, updated_at = ?
-          WHERE id IN (
-                  SELECT id FROM agent_outbox
-                   WHERE ${ready} AND recipient = ?
-                     AND (SELECT COUNT(*) FROM agent_outbox WHERE ${ready} AND recipient = ?) >= 2
-                   ORDER BY send_after, id LIMIT ${MAX_DIGEST_PARTS})`,
-      ).bind(digestId, now, principal, channel, now, recipient, principal, channel, now, recipient),
-      db.prepare(
-        `INSERT INTO agent_outbox (id, principal, channel, recipient, subject, body, priority, max_attempts, send_after, created_at, updated_at)
-         SELECT ?, ?, ?, ?, COUNT(*) || ' updates', group_concat(part, char(10) || char(10) || '---' || char(10) || char(10)),
-                'normal', MAX(max_attempts), ?, ?, ?
-           FROM (SELECT CASE WHEN subject IS NULL THEN body ELSE subject || char(10) || body END AS part, max_attempts, digest_id
-                   FROM agent_outbox WHERE digest_id = ? ORDER BY send_after, id)
-          GROUP BY digest_id`,
-      ).bind(digestId, principal, channel, recipient, now, now, now, digestId),
-    ]);
-    folded += changes(marked);
-  }
-  return folded;
+async function foldDigest(db: D1Database, principal: string, channel: string, now: string): Promise<number> {
+  const next = await db.prepare(
+    `SELECT recipient FROM agent_outbox WHERE ${FOLDABLE}
+      GROUP BY recipient HAVING COUNT(*) >= 2 ORDER BY MIN(send_after), recipient LIMIT 1`,
+  ).bind(principal, channel, now).first<{ recipient: string }>();
+  if (!next) return 0;
+  const { recipient } = next;
+  const digestId = crypto.randomUUID();
+  // Both or neither. The digest's text is built from the rows this batch
+  // marked, so a concurrent fold can't put a message in two digests. The
+  // count is checked again here, since another dispatcher may have just run.
+  // One more than a full digest is split so that no message is left alone.
+  const [marked] = await db.batch([
+    db.prepare(
+      `UPDATE agent_outbox SET status = 'folded', digest_id = ?, updated_at = ?
+        WHERE id IN (
+                SELECT id FROM agent_outbox
+                 WHERE ${FOLDABLE} AND recipient = ?
+                   AND (SELECT COUNT(*) FROM agent_outbox WHERE ${FOLDABLE} AND recipient = ?) >= 2
+                 ORDER BY send_after, id
+                 LIMIT (SELECT CASE COUNT(*) WHEN ${MAX_DIGEST_PARTS + 1} THEN ${MAX_DIGEST_PARTS - 1} ELSE ${MAX_DIGEST_PARTS} END
+                          FROM agent_outbox WHERE ${FOLDABLE} AND recipient = ?))`,
+    ).bind(
+      digestId, now, principal, channel, now, recipient,
+      principal, channel, now, recipient, principal, channel, now, recipient,
+    ),
+    db.prepare(
+      `INSERT INTO agent_outbox (id, principal, channel, recipient, subject, body, priority, max_attempts, send_after, created_at, updated_at)
+       SELECT ?, ?, ?, ?, COUNT(*) || ' updates', group_concat(part, char(10) || char(10) || '---' || char(10) || char(10)),
+              'normal', MAX(max_attempts), ?, ?, ?
+         FROM (SELECT CASE WHEN subject IS NULL THEN body ELSE subject || char(10) || body END AS part, max_attempts, digest_id
+                 FROM agent_outbox WHERE digest_id = ? ORDER BY send_after, id)
+        GROUP BY digest_id`,
+    ).bind(digestId, principal, channel, recipient, now, now, now, digestId),
+  ]);
+  return changes(marked);
 }
 
-/** Claim the next message for one principal and channel, or null when none is ready or the rate limit is reached. */
+/**
+ * Claim the next message for one principal and channel, or null when none can
+ * go out or the rate limit is reached. On a digest channel, a message that
+ * could be folded with another is never claimed, even if folding failed or
+ * the other message arrived after the fold.
+ */
 async function claimNext(
   db: D1Database, principal: string, channel: string, config: OutboxChannel, at: Date,
 ): Promise<OutboxMessage | null> {
@@ -436,17 +450,19 @@ async function claimNext(
       `UPDATE agent_outbox
           SET status = 'sending', claim_id = ?, lease_until = ?, attempts = attempts + 1, updated_at = ?
         WHERE id = (
-                SELECT id FROM agent_outbox
+                SELECT id FROM agent_outbox AS m
                  WHERE principal = ? AND channel = ? AND attempts < max_attempts
                    AND ((status = 'pending' AND send_after <= ?) OR (status = 'sending' AND lease_until <= ?))
                    AND (? = 0 OR priority = 'high')
+                   AND (? = 0 OR priority <> 'low' OR attempts > 0 OR NOT EXISTS (
+                         SELECT 1 FROM agent_outbox WHERE ${FOLDABLE} AND recipient = m.recipient AND id <> m.id))
                  ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, send_after, id
                  LIMIT 1)
           AND (SELECT COUNT(*) FROM agent_outbox_attempts
                 WHERE principal = ? AND channel = ? AND attempted_at > ?) < ?`,
     ).bind(
       claimId, new Date(at.getTime() + LEASE_MS).toISOString(), now,
-      principal, channel, now, now, quiet,
+      principal, channel, now, now, quiet, config.digest ? 1 : 0, principal, channel, now,
       principal, channel, new Date(at.getTime() - windowMs).toISOString(), Math.floor(max),
     ),
     db.prepare(
@@ -549,13 +565,6 @@ export async function dispatchOutbox(db: D1Database, options: DispatchOptions): 
       continue;
     }
     queues.push({ principal, channel, config });
-    if (config.digest && !(config.quietHours && inQuietHours(config.quietHours, clock()))) {
-      try {
-        summary.folded += await foldDigests(db, principal, channel, start);
-      } catch (error) {
-        summary.errors.push(`digest ${principal}/${channel}: ${errorText(error)}`);
-      }
-    }
   }
 
   let attempts = 0;
@@ -563,9 +572,19 @@ export async function dispatchOutbox(db: D1Database, options: DispatchOptions): 
     const next: typeof queues = [];
     for (const queue of queues) {
       if (attempts >= limit || Date.now() >= stopAt) return summary;
+      // One time for both, so the claim sees nothing as due, and no quiet hours
+      // as over, that the fold didn't.
+      const claimAt = clock();
+      if (queue.config.digest && !(queue.config.quietHours && inQuietHours(queue.config.quietHours, claimAt))) {
+        try {
+          summary.folded += await foldDigest(db, queue.principal, queue.channel, claimAt.toISOString());
+        } catch (error) {
+          summary.errors.push(`digest ${queue.principal}/${queue.channel}: ${errorText(error)}`);
+        }
+      }
       let message: OutboxMessage | null;
       try {
-        message = await claimNext(db, queue.principal, queue.channel, queue.config, clock());
+        message = await claimNext(db, queue.principal, queue.channel, queue.config, claimAt);
       } catch (error) {
         summary.errors.push(`claim ${queue.principal}/${queue.channel}: ${errorText(error)}`);
         continue;

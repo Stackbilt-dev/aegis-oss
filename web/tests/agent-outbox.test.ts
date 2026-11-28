@@ -450,6 +450,101 @@ describe('dispatch', () => {
     expect(sent).toEqual(['2 updates', '2 updates']);
   });
 
+  it.each([
+    [2, [2]], [20, [20]], [21, [19, 2]], [22, [20, 2]], [25, [20, 5]], [40, [20, 20]], [41, [20, 19, 2]], [50, [20, 20, 10]],
+  ])('%i ready low-priority messages all go out in digests', async (n, sizes) => {
+    const db = createSqliteD1(SCHEMA);
+    for (let i = 0; i < n; i++) put(db, { priority: 'low' });
+    const sent: Array<string | null> = [];
+    const channels = email(async (m) => { sent.push(m.subject); }, { digest: true });
+    expect(await dispatchOutbox(db, { channels, now: T0 })).toMatchObject({ folded: n, sent: sizes.length, errors: [] });
+    expect(sent.sort()).toEqual(sizes.map((size) => `${size} updates`).sort());
+    expect(await listOutbox(db, { status: 'folded', limit: 100 })).toHaveLength(n);
+  });
+
+  it('a tight limit holds back the rest of a backlog instead of sending it singly', async () => {
+    const db = createSqliteD1(SCHEMA);
+    for (let i = 0; i < 50; i++) put(db, { priority: 'low' });
+    const sent: Array<string | null> = [];
+    const channels = email(async (m) => { sent.push(m.subject); }, { digest: true, rateLimit: { max: 1, windowMs: HOUR } });
+    for (let h = 0; h < 4; h++) await dispatchOutbox(db, { channels, now: later(h * HOUR) });
+    expect(sent.sort()).toEqual(['10 updates', '20 updates', '20 updates']);
+  });
+
+  it('folds low-priority messages that are added or become due during a dispatch', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+    try {
+      const db = createSqliteD1(SCHEMA);
+      put(db, { priority: 'high', subject: 'h' });
+      put(db, { priority: 'low', send_after: later(500).toISOString() });
+      const sent: Array<string | null> = [];
+      const channels = email(async (m) => {
+        sent.push(m.subject);
+        if (m.subject !== 'h') return;
+        vi.setSystemTime(later(1000));
+        for (let i = 0; i < 2; i++) put(db, { priority: 'low', send_after: later(1000).toISOString() });
+      }, { digest: true });
+      expect(await dispatchOutbox(db, { channels })).toMatchObject({ folded: 3, sent: 2 });
+      expect(sent).toEqual(['h', '3 updates']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('folds when quiet hours end during a dispatch', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-01T06:59:59.000Z') });
+    try {
+      const db = createSqliteD1(SCHEMA);
+      const due = { send_after: '2026-06-01T01:00:00.000Z' };
+      put(db, { ...due, priority: 'high', subject: 'h' });
+      for (let i = 0; i < 3; i++) put(db, { ...due, priority: 'low' });
+      const sent: Array<string | null> = [];
+      const channels = email(async (m) => {
+        sent.push(m.subject);
+        vi.setSystemTime(new Date('2026-06-01T07:00:00.000Z'));
+      }, { digest: true, quietHours: { start: 22, end: 7, timeZone: 'UTC' } });
+      expect(await dispatchOutbox(db, { channels })).toMatchObject({ folded: 3, sent: 2 });
+      expect(sent).toEqual(['h', '3 updates']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('holds foldable messages when folding fails, and still sends the others', async () => {
+    const db = createSqliteD1(SCHEMA);
+    put(db, { priority: 'low' });
+    put(db, { priority: 'low' });
+    put(db, { priority: 'low', recipient: 'alone@example.com', subject: 'alone' });
+    put(db, { priority: 'low', subject: 'tried', attempts: 1 });
+    put(db, { subject: 'normal' });
+    const sent: Array<string | null> = [];
+    const channels = email(async (m) => { sent.push(m.subject); }, { digest: true });
+    const prepare = db.prepare.bind(db);
+    const broken = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      if (sql.includes('HAVING COUNT(*) >= 2')) throw new Error('D1 down');
+      return prepare(sql);
+    });
+    const summary = await dispatchOutbox(db, { channels, now: T0 });
+    expect(summary).toMatchObject({ folded: 0, sent: 3 });
+    expect(summary.errors[0]).toContain('D1 down');
+    expect(sent.sort()).toEqual(['alone', 'normal', 'tried']);
+    broken.mockRestore();
+    expect(await dispatchOutbox(db, { channels, now: later(1) })).toMatchObject({ folded: 2, sent: 1 });
+  });
+
+  it('without digests, low-priority messages still go out one by one', async () => {
+    const db = createSqliteD1(SCHEMA);
+    for (let i = 0; i < 3; i++) put(db, { priority: 'low' });
+    expect(await dispatchOutbox(db, { channels: email(async () => undefined), now: T0 })).toMatchObject({ folded: 0, sent: 3 });
+  });
+
+  it('records how many messages a handler asked for before it threw', async () => {
+    const db = createSqliteD1(SCHEMA);
+    await run(db, async ([e], ctx) => { ctx.outbox.send(msg(e)); throw new Error('boom'); });
+    expect(await listRuns(db)).toMatchObject([{ outcome: 'silent', requested: 1, messages: 0, error: 'boom' }]);
+    expect(count(db, 'agent_outbox')).toBe(0);
+  });
+
   it('does not make a one-message digest when another dispatcher takes the rest first', async () => {
     const db = createSqliteD1(SCHEMA);
     const taken = put(db, { priority: 'low' });
