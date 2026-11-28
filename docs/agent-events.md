@@ -116,8 +116,13 @@ A lost notify (for example, the Worker failing between the insert and the notify
 `@stackbilt/aegis-core/kernel/timers` (step 4). A timer is a row in `agent_timers` that becomes an inbox event when it's due. The scheduler only inserts into `agent_events`; it never starts work itself.
 
 - **One-shot timers** (`rrule` null) fire once and are then `done`. Use them for follow-ups the agent sets for itself.
-- **Recurring timers** take a small RRULE subset: `FREQ=MINUTELY|HOURLY|DAILY|WEEKLY` with an optional `INTERVAL` (1–1000), at least 5 minutes apart. After each fire the timer moves to the first occurrence after now, keeping its phase. Missed occurrences are skipped, not replayed.
-- **Exactly once per occurrence.** Each fire is enqueued with `source = 'timer'` and `sourceId = "<timer id>@<due_at>"`, so the inbox dedup absorbs a crash between enqueue and update, or two schedulers. The timer row then advances with a compare-and-set on `due_at`.
+- **Recurring timers** take a small RRULE subset: `FREQ=MINUTELY|HOURLY|DAILY|WEEKLY` with an optional `INTERVAL` (1–1000), at least 5 minutes apart. After each fire the timer moves to the first occurrence after now, keeping its phase in UTC. `DAILY` and `WEEKLY` are fixed 24 h and 7 d periods, so local wall-clock times shift by an hour across DST. Missed occurrences are skipped, not replayed. A recurring timer whose rule stops parsing is retired (`done`) and reported.
+- **Exactly once per occurrence.** Each fire is one `db.batch()`:
+  - It inserts the event (`source = 'timer'`, `sourceId = "<timer id>@<due_at>"`) only while the timer is still active at that occurrence, so a cancel that lands mid-run wins.
+  - It compare-and-sets the timer row to its next occurrence.
+  - The batch commits both or neither. A second scheduler on the same occurrence changes nothing.
+  - `fireDueTimers` returns only principals with a new event. If a notify fails, the runner learns about the event through its next alarm or notify (see [Safety net](#safety-net)).
+- **Due dates.** `due_at` is stored as ISO text and compared as text, so a timer's due date must fall between 1970 and 9999.
 - **Caps.** Each principal can hold at most a set number of active timers per creator: `agent` 20, `operator` 200, `system` 500. The defaults can be overridden. The check and the insert are one statement.
 - **API.** `createTimer`, `cancelTimer`, `listTimers`, `fireDueTimers({ now, limit })` and `nextOccurrence`. `fireDueTimers` returns the principals that got a new event, so you can notify their runners.
 - **Wiring is opt-in.** Nothing in core fires timers on its own.

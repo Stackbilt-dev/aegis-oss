@@ -85,7 +85,7 @@ describe('firing', () => {
     // Simulate the crash: put the row back as if the UPDATE never ran.
     db.raw.prepare("UPDATE agent_timers SET status = 'active', fire_count = 0 WHERE id = ?").run(id);
     const again = await fireDueTimers(db, { now: at(3) });
-    expect(again.fired[0].event.duplicate).toBe(true);
+    expect(again.fired[0].duplicate).toBe(true);
     expect(again.principals).toEqual([]); // nothing new to wake a runner for
     expect(events(db)).toHaveLength(1);
     expect(timer(db, id).status).toBe('done');
@@ -113,6 +113,35 @@ describe('firing', () => {
     const after = snapshot();
     const changed = tables.filter((t) => before[t] !== after[t]).sort();
     expect(changed).toEqual(['agent_events', 'agent_timers']);
+  });
+
+  it('a cancel that lands while the scheduler is mid-batch wins: no event', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const a = await createTimer(db, { dueAt: at(1), createdBy: 'agent' }, { now: T0 });
+    const b = await createTimer(db, { dueAt: at(2), createdBy: 'agent' }, { now: T0 });
+    // Cancel b right after a's batch commits, i.e. after the SELECT read b as active.
+    const wrapped = Object.create(db) as D1Database;
+    let calls = 0;
+    (wrapped as any).batch = async (s: never) => {
+      const r = await db.batch(s);
+      if (++calls === 1) expect(await cancelTimer(db, b.id)).toBe(true);
+      return r;
+    };
+    const summary = await fireDueTimers(wrapped, { now: at(5) });
+    expect(summary.fired.map((f) => f.timerId)).toEqual([a.id]);
+    expect(events(db).map((e) => e.source_id)).toEqual([`${a.id}@${at(1).toISOString()}`]);
+    expect(timer(db, b.id).status).toBe('cancelled');
+  });
+
+  it('retires a recurring timer whose rule no longer parses, instead of re-failing every tick', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const { id } = await createTimer(db, { dueAt: at(1), rrule: 'FREQ=HOURLY', createdBy: 'system' }, { now: T0 });
+    db.raw.prepare("UPDATE agent_timers SET rrule = 'FREQ=MINUTELY' WHERE id = ?").run(id);
+    const summary = await fireDueTimers(db, { now: at(2) });
+    expect(summary.errors[0].error).toMatch(/^retired:/);
+    expect(timer(db, id).status).toBe('done');
+    expect(events(db)).toHaveLength(0);
+    expect((await fireDueTimers(db, { now: at(3) })).errors).toHaveLength(0);
   });
 
   it('cancelled timers never fire', async () => {
@@ -143,6 +172,7 @@ describe('creation limits', () => {
   it('validates inputs before writing', async () => {
     const db = createSqliteD1(SCHEMA);
     await expect(createTimer(db, { dueAt: new Date('nope'), createdBy: 'agent' })).rejects.toThrow(/dueAt/);
+    await expect(createTimer(db, { dueAt: new Date('+010000-01-01T00:00:00Z'), createdBy: 'operator' })).rejects.toThrow(/1970 and 9999/);
     await expect(createTimer(db, { dueAt: at(1), createdBy: 'bot' as never })).rejects.toThrow(/createdBy/);
     await expect(createTimer(db, { dueAt: at(1), createdBy: 'agent', rrule: 'FREQ=YEARLY' })).rejects.toThrow(/FREQ/);
     await expect(createTimer(db, { dueAt: at(1), createdBy: 'agent', principal: 'bad principal!' })).rejects.toThrow(/principal/);
@@ -190,6 +220,18 @@ describe('set_followup / cancel_followup', () => {
     expect(await handleFollowupTool(db, 'cancel_followup', { id: op.id }, { principal: 'operator' })).toMatch(/^Error/);
     expect(await handleFollowupTool(db, 'cancel_followup', { id }, { principal: 'operator' })).toMatch(/cancelled/);
     expect(await handleFollowupTool(db, 'other_tool', {}, {})).toBeNull();
+  });
+
+  it('cancel without a principal is scoped to operator, never to any principal', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const out = await handleFollowupTool(db, 'set_followup', { due_at: '2026-11-27T14:00:00Z', note: 'n' }, { now: T0, principal: 'victim' });
+    const id = /Follow-up (\S+) set/.exec(out!)![1];
+    expect(await handleFollowupTool(db, 'cancel_followup', { id }, {})).toMatch(/^Error/);
+    expect(timer(db, id).status).toBe('active');
+    expect(await handleFollowupTool(db, 'cancel_followup', { id }, { principal: 'bad principal!' })).toMatch(/^Error: .*principal/);
+    // And set without a principal stores under operator.
+    const own = await handleFollowupTool(db, 'set_followup', { due_at: '2026-11-27T14:00:00Z', note: 'n' }, { now: T0 });
+    expect(timer(db, /Follow-up (\S+) set/.exec(own!)![1]).principal).toBe('operator');
   });
 
   it('rejects bad due_at values and enforces the cap', async () => {

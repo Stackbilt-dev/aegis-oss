@@ -16,7 +16,7 @@
 // createAegisApp({ scheduledTasks }) or call fireDueTimers() from your
 // runner's handler, so consumers that don't opt in see no change.
 
-import { enqueueEvent, normalizePrincipal, type EnqueueEventResult } from './events.js';
+import { DEFAULT_MAX_ATTEMPTS, normalizePrincipal } from './events.js';
 import type { EdgeEnv } from './dispatch.js';
 
 export type TimerCreator = 'system' | 'agent' | 'operator';
@@ -102,8 +102,14 @@ export function nextOccurrence(rrule: string, dueAt: Date, after: Date): Date {
 
 // ─── CRUD ────────────────────────────────────────────────────
 
+// due_at is compared as ISO text, which sorts correctly only for years
+// 1970–9999 (later years serialise as "+010000-…" and would look due at once).
+const MIN_DUE_MS = Date.UTC(1970, 0, 1);
+const MAX_DUE_MS = Date.UTC(9999, 11, 31, 23, 59, 59);
+
 function validDate(value: unknown, name: string): Date {
   if (!(value instanceof Date) || Number.isNaN(value.getTime())) throw new Error(`timer: ${name} must be a valid Date`);
+  if (value.getTime() < MIN_DUE_MS || value.getTime() > MAX_DUE_MS) throw new Error(`timer: ${name} must be between 1970 and 9999`);
   return value;
 }
 
@@ -178,11 +184,15 @@ export async function listTimers(
 
 // ─── Firing ──────────────────────────────────────────────────
 
+const changes = (result: unknown): number => Number((result as { meta?: { changes?: number } } | undefined)?.meta?.changes ?? 0);
+
 export interface FiredTimer {
   timerId: string;
   principal: string;
   occurrence: string;
-  event: EnqueueEventResult;
+  /** The inbox event this fire inserted, or null when it already existed (a replay after a crash). */
+  eventId: string | null;
+  duplicate: boolean;
   /** The timer's next due_at, or null when it is done. */
   next: string | null;
 }
@@ -196,46 +206,69 @@ export interface FireSummary {
 
 /**
  * Move every due active timer (up to `limit`, oldest first) into agent_events.
- * The only write outside agent_timers is enqueueEvent: this never runs work.
+ * This writes only agent_events and agent_timers; it never runs work.
+ *
+ * Each occurrence is one db.batch() (atomic):
+ *   1. insert the event, only if the timer is still active at this occurrence
+ *      (so a cancel that lands mid-loop wins), deduped on its sourceId;
+ *   2. compare-and-set the timer to its next occurrence, or to done.
+ * A second scheduler on the same occurrence changes nothing. A replay after a
+ * crash between the two can't happen: the batch commits both or neither.
  */
 export async function fireDueTimers(db: D1Database, opts: { now?: Date; limit?: number } = {}): Promise<FireSummary> {
   const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? 100)), 500);
   const { results } = await db.prepare(
     "SELECT * FROM agent_timers WHERE status = 'active' AND due_at <= ? ORDER BY due_at ASC LIMIT ?",
-  ).bind(now.toISOString(), limit).all<AgentTimer>();
+  ).bind(nowIso, limit).all<AgentTimer>();
 
   const summary: FireSummary = { fired: [], principals: [], errors: [] };
   const woke = new Set<string>();
   for (const timer of results ?? []) {
+    const occurrence = timer.due_at;
+    // Computed before anything is written: a timer whose rule no longer parses
+    // is retired, so it can't re-fail every tick and starve the queue.
+    let next: string | null = null;
+    if (timer.rrule) {
+      try {
+        next = nextOccurrence(timer.rrule, new Date(occurrence), now).toISOString();
+      } catch (error) {
+        await db.prepare(
+          "UPDATE agent_timers SET status = 'done', last_fired_at = ? WHERE id = ? AND status = 'active' AND due_at = ?",
+        ).bind(nowIso, timer.id, occurrence).run().catch(() => {});
+        summary.errors.push({ timerId: timer.id, error: `retired: ${error instanceof Error ? error.message : String(error)}` });
+        continue;
+      }
+    }
     try {
-      const occurrence = timer.due_at;
-      let payload: unknown;
-      try { payload = JSON.parse(timer.event_payload); } catch { payload = {}; }
-      const event = await enqueueEvent(db, {
-        source: 'timer',
-        sourceId: `${timer.id}@${occurrence}`,
-        principal: timer.principal,
-        kind: timer.event_kind,
-        payload: {
-          ...(payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : { value: payload }),
-          timer: { id: timer.id, due_at: occurrence, note: timer.note, ref: timer.ref, created_by: timer.created_by },
-        },
-        availableAt: now,
-      }, now);
-
-      const next = timer.rrule ? nextOccurrence(timer.rrule, new Date(occurrence), now).toISOString() : null;
-      // Compare-and-set on due_at: a second scheduler that fired the same
-      // occurrence (its enqueue was a duplicate) changes nothing here.
-      await db.prepare(
-        `UPDATE agent_timers
-            SET due_at = COALESCE(?, due_at), status = CASE WHEN ? IS NULL THEN 'done' ELSE status END,
-                fire_count = fire_count + 1, last_fired_at = ?
-          WHERE id = ? AND status = 'active' AND due_at = ?`,
-      ).bind(next, next, now.toISOString(), timer.id, occurrence).run();
-
-      summary.fired.push({ timerId: timer.id, principal: timer.principal, occurrence, event, next });
-      if (!event.duplicate) woke.add(timer.principal);
+      let stored: unknown;
+      try { stored = JSON.parse(timer.event_payload); } catch { stored = {}; }
+      const payload = JSON.stringify({
+        ...(stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : { value: stored }),
+        timer: { id: timer.id, due_at: occurrence, note: timer.note, ref: timer.ref, created_by: timer.created_by },
+      });
+      const eventId = crypto.randomUUID();
+      const sourceId = `${timer.id}@${occurrence}`;
+      const [inserted, advanced] = await db.batch([
+        db.prepare(
+          `INSERT INTO agent_events (id, principal, source, source_id, kind, payload, status, attempts, max_attempts, available_at, created_at, updated_at)
+           SELECT ?, principal, 'timer', ?, event_kind, ?, 'pending', 0, ?, ?, ?, ?
+             FROM agent_timers WHERE id = ? AND status = 'active' AND due_at = ?
+           ON CONFLICT (principal, source, source_id) DO NOTHING`,
+        ).bind(eventId, sourceId, payload, DEFAULT_MAX_ATTEMPTS, nowIso, nowIso, nowIso, timer.id, occurrence),
+        db.prepare(
+          `UPDATE agent_timers
+              SET due_at = COALESCE(?, due_at), status = CASE WHEN ? IS NULL THEN 'done' ELSE status END,
+                  fire_count = fire_count + 1, last_fired_at = ?
+            WHERE id = ? AND status = 'active' AND due_at = ?`,
+        ).bind(next, next, nowIso, timer.id, occurrence),
+      ]);
+      // Not advanced: cancelled, or another scheduler already took this occurrence.
+      if (!changes(advanced)) continue;
+      const isNew = changes(inserted) > 0;
+      summary.fired.push({ timerId: timer.id, principal: timer.principal, occurrence, eventId: isNew ? eventId : null, duplicate: !isNew, next });
+      if (isNew) woke.add(timer.principal);
     } catch (error) {
       summary.errors.push({ timerId: timer.id, error: error instanceof Error ? error.message : String(error) });
     }
@@ -315,6 +348,12 @@ export async function handleFollowupTool(
   opts: { principal?: string; now?: Date; cap?: number } = {},
 ): Promise<string | null> {
   const now = opts.now ?? new Date();
+  // Always scoped to one principal: an omitted principal is 'operator', the
+  // same default set_followup stores under, never "any principal".
+  let principal: string;
+  try { principal = normalizePrincipal(opts.principal); } catch (error) {
+    return `Error: ${error instanceof Error ? error.message : String(error)}`;
+  }
   if (name === 'set_followup') {
     const raw = input.due_at;
     if (typeof raw !== 'string' || !/(Z|[+-]\d{2}:?\d{2})$/.test(raw.trim())) {
@@ -327,7 +366,7 @@ export async function handleFollowupTool(
     if (typeof input.note !== 'string' || !input.note.trim()) return 'Error: note is required.';
     try {
       const { id } = await createTimer(db, {
-        dueAt, createdBy: 'agent', principal: opts.principal, eventKind: 'followup',
+        dueAt, createdBy: 'agent', principal, eventKind: 'followup',
         note: input.note, ref: typeof input.ref === 'string' ? input.ref : null,
       }, { now, caps: opts.cap !== undefined ? { agent: opts.cap } : undefined });
       return `Follow-up ${id} set for ${dueAt.toISOString()}.`;
@@ -337,7 +376,7 @@ export async function handleFollowupTool(
   }
   if (name === 'cancel_followup') {
     if (typeof input.id !== 'string' || !input.id) return 'Error: id is required.';
-    const cancelled = await cancelTimer(db, input.id, { principal: opts.principal, createdBy: 'agent' });
+    const cancelled = await cancelTimer(db, input.id, { principal, createdBy: 'agent' });
     return cancelled ? `Follow-up ${input.id} cancelled.` : `Error: no active follow-up ${input.id} of yours.`;
   }
   return null;
