@@ -113,7 +113,7 @@ export function normalizeLeaseMs(value: number | undefined): number {
  * Turn whatever the handler returned into one outcome per event.
  * Runs inside the handler's error boundary, so a bad result never escapes.
  */
-function resolveOutcomes(events: AgentEvent[], result: unknown): Map<string, RunOutcome> {
+export function resolveOutcomes(events: AgentEvent[], result: unknown): Map<string, RunOutcome> {
   const outcomes = new Map<string, RunOutcome>();
   const all = (outcome: RunOutcome) => { for (const e of events) outcomes.set(e.id, outcome); };
 

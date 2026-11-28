@@ -1,0 +1,23 @@
+[
+  {
+    "name": "routine CI pass stays quiet",
+    "events": [{ "id": "ci-1", "source": "github", "kind": "ci", "payload": { "conclusion": "success" } }],
+    "expect": []
+  },
+  {
+    "name": "a burst of two failures needs one message each",
+    "events": [
+      { "id": "ci-2", "source": "github", "kind": "ci", "payload": { "conclusion": "failure", "job": "build" } },
+      { "id": "ci-3", "source": "github", "kind": "ci", "payload": { "conclusion": "failure", "job": "lint" } }
+    ],
+    "expect": [
+      { "channel": "email", "contains": "failed" },
+      { "channel": "email", "contains": "build" }
+    ]
+  },
+  {
+    "name": "a direct question gets an answer",
+    "events": [{ "id": "q-1", "source": "chat", "kind": "user_message", "payload": { "text": "status?" } }],
+    "expect": [{ "channel": "chat", "eventId": "q-1" }]
+  }
+]

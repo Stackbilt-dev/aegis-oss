@@ -185,10 +185,89 @@ export const AgentRunnerDO = createAgentRunnerDO<Env>({
 
 Nothing in core asks for approvals or runs approved calls until you wire `withApprovals` and the routes in. Existing databases need `migrations/0007_agent_approvals.sql`.
 
+## Outbox
+
+`@stackbilt/aegis-core/kernel/outbox` (step 3). Runs don't send messages themselves. They queue them, and a dispatcher sends them with rate limits, quiet hours and digests. **A run that queues nothing is silent, and silent is the default.**
+
+```ts
+import { withOutbox, createOutboxDispatchTask, type OutboxRunContext } from '@stackbilt/aegis-core/kernel/outbox';
+import { createEmailSender } from '@stackbilt/aegis-core/kernel/outbox-senders';
+
+// Outbox outside, approvals inside.
+handle: withOutbox({ db: (env: Env) => env.DB }, withApprovals({ db: (env: Env) => env.DB, tools },
+  async (events, ctx: OutboxRunContext, env: Env) => {
+    ctx.outbox.send({ eventId: events[0].id, channel: 'email', recipient: 'me@example.com', subject: 'Build failed', body: '…' });
+  })),
+
+// In createAegisApp({ scheduledTasks }), or call dispatchOutbox() from a more frequent cron:
+createOutboxDispatchTask({ channels: (env) => ({
+  email: {
+    send: createEmailSender({ apiKey: env.resendApiKey, from: 'agent@example.com', allowedRecipients: ['me@example.com'] }),
+    rateLimit: { max: 5, windowMs: 3_600_000 },
+    quietHours: { start: 22, end: 7, timeZone: 'America/Chicago' },
+    digest: true,
+  },
+}) })
+```
+
+### Queueing
+- `ctx.outbox.send()` checks the message and holds it in memory. When the handler returns, the messages and the run's outcome commit in one `db.batch()`. If that fails, the runner retries the whole batch of events, so make the handler's other side effects idempotent.
+- Each message answers one event, so `eventId` is always required. It is queued only if all of these hold:
+  - the event's outcome isn't `retry`;
+  - the run still holds the event's claim;
+  - no earlier run queued messages for that event. So a re-run after a crash can't repeat them, even if it words them differently.
+- A re-run can still send something new if the first run queued nothing for that event. If several events share one message, attach it to one of them. The re-run check is per event, so a re-run that picks a different event can repeat the message.
+- A handler that throws queues nothing. So does an event that returns `retry` on its last attempt and fails; return `failed` if you want its messages sent.
+- **Limits:** 50 messages per run, 16 KB per body, 200 characters per subject.
+
+### Run outcomes
+Each run that reaches the end of the wrapper gets one `agent_runs` row (read it with `listRuns`):
+
+| Outcome | When |
+|---|---|
+| `ask` | the handler returned a deferral for an [approval](#approvals) on an event the run still held. Messages from the same run are still queued. |
+| `send` | otherwise, at least one message was queued |
+| `silent` | otherwise, including when the handler threw or the commit failed (`error` is set) |
+
+- `requested` is how many messages the handler asked for, and `messages` is how many were queued.
+- A run the platform kills can end without a row. So can a run whose commit fails, if recording the error fails too. Its events are re-run under a new run ID.
+
+### Dispatching
+`dispatchOutbox(db, { channels })` sends what's due, high priority first. It takes one message per principal and channel in turn.
+- **`sendAfter`:** a message is never sent before its `sendAfter`.
+- **Rate limit:** at most `max` attempts per principal and channel in any rolling `windowMs` (default 10 per hour, window at most 24 h). Retries and high-priority messages count. The limit is checked in the same statement that claims the message, so concurrent dispatchers can't exceed it.
+- **Quiet hours:** only `high` messages go out. The rest wait.
+- **Digests** (`digest: true`): two or more due `low` messages to the same recipient become one `normal` message. Each digest takes up to 20, and any others ready for that recipient wait for another digest instead of going out one by one (21 become 19 and 2). A `low` message goes out alone only if no other is ready to fold with it. The originals become `folded` and point to it through `digest_id`. Messages that have already been tried aren't folded. Digests aren't folded again, so when the rate limit is tight or the provider is down, several can be waiting to send.
+- **Failures:** a failed attempt is retried after 1, 2, 4… minutes, up to 1 h apart (5 attempts by default). When attempts run out, or the sender throws `OutboxPermanentError`, the message becomes `failed`. In the same batch, it gets a high-priority `[MESSAGE FAILED]` agenda item. The agenda reaches prompts, so that item leaves out the recipient, the body and the error; the error is on the outbox row.
+- **Unconfigured channels:** their messages stay `pending` and are reported in `unroutable`. `createOutboxDispatchTask` throws for those, for final failures and for database errors, so they show in `task_runs`.
+- **Time limits:** each send gets `sendTimeoutMs` (default 30 s, at most 2 min). No new send starts after `maxDurationMs` (default 60 s). Each send also makes about four D1 calls, so keep `limit` (default 50) within your plan's per-invocation limits: hitting one between a send and saving its result can cause a resend.
+
+**Delivery is at least once.** If a dispatcher dies, a send times out, or recording the result fails, a message that was delivered can be sent again. Every attempt uses the same `idempotencyKey`, the message ID, so pass it to the provider. If the last attempt is interrupted, the message fails with "delivery unknown".
+
+The core cron is hourly, so `createOutboxDispatchTask` can deliver up to an hour late, and retries wait for the next tick. Call `dispatchOutbox` more often if you need faster delivery.
+
+### Senders
+The agent chooses each message's recipient, so a sender must never deliver to an address just because the agent gave it. The senders in `kernel/outbox-senders` only deliver to recipients the operator configured:
+
+| Sender | `recipient` is | Limited to |
+|---|---|---|
+| `createEmailSender` (Resend, plain text) | an email address | `allowedRecipients` |
+| `createWebhookSender` | an endpoint name, never a URL | `endpoints` (https only, redirects not followed) |
+| `createChatSender` | a conversation ID | conversations whose `user_id` is the principal (or what `userId` maps it to) |
+
+- The email and webhook limits belong to the sender, not the principal. Principals that share a channel can reach the same recipients; give them separate channels if they shouldn't.
+- Network errors, timeouts, 408, 409, 425, 429 and 5xx are retried. Any other HTTP error is permanent.
+- Resend remembered idempotency keys for 24 h when this was written. A retry later than that can deliver twice.
+- The chat sender stores the message but doesn't push it to connected clients.
+
+### Eval
+`evaluateOutbox(handler, cases, ...args)` (`kernel/outbox-eval`) replays recorded events through your handler and reports messages sent, unnecessary messages and missed messages. It applies the same message validation and `retry` filtering as `withOutbox`, but not the claim or earlier-run checks. It queues and sends nothing. Your handler still runs, so give it stub tools. Each case is one run's events plus the messages it should send; an empty `expect` means it should stay silent. For an example, see `web/tests/fixtures/outbox-replay.json`.
+
+Nothing in core queues or sends through the outbox until you wire it in. Existing databases need `migrations/0008_agent_outbox.sql`.
+
 ## Not yet
 
 - Folding events that arrive mid-run into the current run, or interrupting it
 - Resuming a session mid-loop after an approval. By design, approvals resume at the tool call (see [Approvals](#approvals)).
-- The outbox (step 3)
-- Moving `inbox-processor` and scheduled plugins onto events and timers (step 5)
-- Pruning old `done`/`failed` rows, and finished timers
+- Moving `inbox-processor` and scheduled plugins onto events and timers (step 5). Until then, existing briefings and alerts still send directly, not through the outbox.
+- Pruning old `done`/`failed` rows, finished timers, and finished runs and outbox messages
