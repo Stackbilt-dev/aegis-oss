@@ -162,12 +162,19 @@ ccTasks.post('/api/cc-tasks/:id/start', bodyLimit({ maxSize: CC_TASKS_BODY_LIMIT
     return c.json({ error: 'Task changed while starting; it is no longer a runnable pending task' }, 409);
   }
 
-  // Update board item if linked to a GitHub issue
-  const task = await c.env.DB.prepare(
-    'SELECT github_issue_repo, github_issue_number FROM cc_tasks WHERE id = ?',
-  ).bind(taskId).first<{ github_issue_repo: string | null; github_issue_number: number | null }>();
-  if (task?.github_issue_repo && task.github_issue_number) {
-    await moveBoardItemLocal(c.env.DB, task.github_issue_repo, task.github_issue_number, 'in_progress').catch(() => {});
+  // The task is running now. Nothing after this may turn the answer into an
+  // error: the task runner treats a non-2xx /start as "not started" and skips
+  // the task, which would leave it running with no owner.
+  try {
+    // Update board item if linked to a GitHub issue
+    const task = await c.env.DB.prepare(
+      'SELECT github_issue_repo, github_issue_number FROM cc_tasks WHERE id = ?',
+    ).bind(taskId).first<{ github_issue_repo: string | null; github_issue_number: number | null }>();
+    if (task?.github_issue_repo && task.github_issue_number) {
+      await moveBoardItemLocal(c.env.DB, task.github_issue_repo, task.github_issue_number, 'in_progress');
+    }
+  } catch (error) {
+    console.warn(`[cc-tasks] ${taskId} started; board update failed:`, error instanceof Error ? error.message : String(error));
   }
 
   return c.json({ id: taskId, status: 'running' });

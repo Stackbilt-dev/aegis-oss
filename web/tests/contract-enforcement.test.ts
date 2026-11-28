@@ -120,6 +120,22 @@ describe('cc-tasks routes enforce the CCTask contract', () => {
     expect(status('o1')).toBe('running');
   });
 
+  it('a failure after the task is marked running still answers 200 (a 5xx would make the runner skip a running task)', async () => {
+    fresh();
+    insert('b1', { authority: 'operator' });
+    const failing = Object.create(db) as D1Database;
+    (failing as any).prepare = (sql: string) => {
+      if (sql.includes('SELECT github_issue_repo')) throw new Error('D1 hiccup');
+      return db.prepare(sql);
+    };
+    const a = new Hono<any>();
+    a.use('*', async (c, next) => { (c.env as any) = { DB: failing }; await next(); });
+    a.route('/', ccTasks);
+    const res = await a.request('/api/cc-tasks/b1/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    expect(res.status).toBe(200);
+    expect(status('b1')).toBe('running');
+  });
+
   it('404 for a missing task; 409 when the task is not pending', async () => {
     fresh();
     insert('r1', { authority: 'operator', status: 'running' });

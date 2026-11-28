@@ -648,3 +648,25 @@ CREATE INDEX IF NOT EXISTS idx_agent_events_claim_id
   ON agent_events(claim_id);
 CREATE INDEX IF NOT EXISTS idx_agent_events_created
   ON agent_events(created_at);
+
+-- Timers (aegis-oss#100 step 4, src/kernel/timers.ts). When due, a timer
+-- becomes an agent_events row (source 'timer'); it never starts work itself.
+-- rrule NULL = one-shot (e.g. an agent's follow-up); otherwise FREQ/INTERVAL.
+CREATE TABLE IF NOT EXISTS agent_timers (
+  id TEXT PRIMARY KEY,
+  principal TEXT NOT NULL DEFAULT 'operator',
+  due_at TEXT NOT NULL,                          -- ISO-8601; next occurrence for recurring timers
+  rrule TEXT,                                    -- NULL = one-shot
+  event_kind TEXT NOT NULL DEFAULT 'timer',      -- agent_events.kind of each fire
+  event_payload TEXT NOT NULL DEFAULT '{}',      -- JSON
+  created_by TEXT NOT NULL CHECK (created_by IN ('system', 'agent', 'operator')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'done', 'cancelled')),
+  fire_count INTEGER NOT NULL DEFAULT 0,
+  last_fired_at TEXT,
+  note TEXT,
+  ref TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_timers_due ON agent_timers(status, due_at);
+CREATE INDEX IF NOT EXISTS idx_agent_timers_principal ON agent_timers(principal, created_by, status);
