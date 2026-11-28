@@ -3,13 +3,18 @@
 // burst of records could hand the next cycle a stale head and fork the chain.
 // Runs the real schema.sql and migration on node:sqlite.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 import { getChainHead, writeTaskAuditRecord } from '../src/kernel/scheduled/task-audit.js';
 import { computeHash } from '../src/lib/audit-chain/chain.js';
 import { GENESIS_HASH } from '../src/lib/audit-chain/types.js';
+import type { EdgeEnv } from '../src/kernel/dispatch.js';
+
+const { consolidation } = vi.hoisted(() => ({ consolidation: vi.fn(async () => {}) }));
+vi.mock('../src/kernel/scheduled/consolidation.js', () => ({ runMemoryConsolidation: consolidation }));
+import { runScheduledTask } from '../src/kernel/scheduled/index.js';
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 const SCHEMA = read('../schema.sql');
@@ -89,5 +94,69 @@ describe('chain linkage', () => {
     // Insert in an order whose primary keys sort opposite to insertion order.
     for (const [id, hash] of [['z', 'h1'], ['m', 'h2'], ['a', 'h3']]) ins.run(id, hash);
     expect(await getChainHead(db)).toBe('h3');
+  });
+});
+
+describe('scheduler writes (through runScheduledTask)', () => {
+  // Counts D1 round trips: each prepare().run/first/all and each batch is one query.
+  function counted(db: ReturnType<typeof createSqliteD1>) {
+    let queries = 0;
+    const wrapped = Object.create(db) as D1Database;
+    (wrapped as any).prepare = (sql: string) => {
+      const stmt = db.prepare(sql) as any;
+      for (const m of ['run', 'first', 'all']) {
+        const orig = stmt[m].bind(stmt);
+        stmt[m] = (...a: unknown[]) => { queries++; return orig(...a); };
+      }
+      const bind = stmt.bind.bind(stmt);
+      stmt.bind = (...a: unknown[]) => { bind(...a); return stmt; };
+      return stmt;
+    };
+    (wrapped as any).batch = async (s: Array<{ run(): Promise<unknown> }>) => {
+      queries++;
+      // the statements inside a batch are not separate queries
+      const before = queries;
+      const r = await db.batch(s as never);
+      queries = before;
+      return r;
+    };
+    return { db: wrapped, queries: () => queries };
+  }
+
+  it('each run stores its task_runs row and audit record in one query', async () => {
+    const db = createSqliteD1(SCHEMA);
+    const c = counted(db);
+    const env = { db: c.db } as unknown as EdgeEnv;
+    expect(await runScheduledTask(env, 'consolidation')).toMatchObject({ status: 'ok' });
+    // 1 chain-head read + 1 batch
+    expect(c.queries()).toBe(2);
+    expect(db.raw.prepare('SELECT task_name, status FROM task_runs').all()).toEqual([{ task_name: 'consolidation', status: 'ok' }]);
+    const audit = rows(db);
+    expect(audit).toHaveLength(1);
+    expect(audit[0].prev_hash).toBe(GENESIS_HASH);
+    expect(JSON.parse(audit[0].payload)).toMatchObject({ task_name: 'consolidation', status: 'ok' });
+
+    consolidation.mockRejectedValueOnce(new Error('boom'));
+    await runScheduledTask(env, 'consolidation');
+    const after = rows(db);
+    expect(after).toHaveLength(2);
+    expect(after[1].prev_hash).toBe(after[0].hash);
+    expect(after[1].event_type).toBe('task.error');
+  });
+
+  it('a failed batch still records the task run, alone, and stores no audit row', async () => {
+    const db = createSqliteD1(SCHEMA);
+    // The audit insert fails (e.g. a deployment's table rejects it); the batch rolls back.
+    db.raw.exec("CREATE TRIGGER no_audit BEFORE INSERT ON task_audit_chain BEGIN SELECT RAISE(ABORT, 'nope'); END;");
+    expect(await runScheduledTask({ db } as unknown as EdgeEnv, 'consolidation')).toMatchObject({ status: 'ok' });
+    expect(db.raw.prepare('SELECT task_name, status FROM task_runs').all()).toEqual([{ task_name: 'consolidation', status: 'ok' }]);
+    expect(rows(db)).toHaveLength(0);
+  });
+
+  it('without the table (pre-0005 database) the run is recorded and nothing throws', async () => {
+    const db = createSqliteD1(SCHEMA);
+    db.raw.exec('DROP TABLE task_audit_chain');
+    expect(await runScheduledTask({ db } as unknown as EdgeEnv, 'consolidation')).toMatchObject({ status: 'ok' });
+    expect(db.raw.prepare('SELECT COUNT(*) AS n FROM task_runs').get()).toEqual({ n: 1 });
   });
 });
