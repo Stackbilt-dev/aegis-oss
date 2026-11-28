@@ -14,6 +14,7 @@ import { runScheduledTasks } from './kernel/scheduled/index.js';
 import type { Env } from './types.js';
 import { handleMcpRequest } from './mcp-server.js';
 import { buildEdgeEnv } from './edge-env.js';
+import { createScheduledTaskRoutes } from './routes/scheduled-tasks.js';
 
 // Core route modules
 import { health } from './routes/health.js';
@@ -51,6 +52,8 @@ app.route('/', content);
 app.route('/', codebeast);
 app.route('/', bluesky);
 app.route('/', dynamicToolsRoutes);
+// Manual task runs use the same env as the scheduled handler below.
+app.route('/', createScheduledTaskRoutes({ buildEnv: (env) => buildEdgeEnv(env) }));
 
 // ─── OAuth 2.1 Provider (wraps /mcp with token auth) ────────
 
