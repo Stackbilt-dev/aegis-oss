@@ -24,7 +24,9 @@
 //   the retry finds 'executing', does not call the tool again, and reports
 //   "outcome unknown" instead.
 // - Every request ends in exactly one tool_result event (executed, failed,
-//   denied or expired), deduped on sourceId "<token>:result".
+//   denied or expired), deduped on sourceId "<token>:result". A request whose
+//   approval event failed for good gets its result from the expireApprovals()
+//   sweep, so run createApprovalExpiryTask() for this to hold.
 //
 // The agenda item a request writes is a notification only. Resolving or
 // dismissing it (by hand, by the agent's agenda tool, or by dreaming's agenda
@@ -36,7 +38,6 @@
 // withApprovals() into your runner handler and mount createApprovalRoutes().
 
 import {
-  DEFAULT_MAX_ATTEMPTS,
   MAX_EVENT_PAYLOAD_BYTES,
   normalizePrincipal,
   type AgentEvent,
@@ -94,6 +95,12 @@ export const MAX_TOOL_INPUT_BYTES = 64 * 1024;
 export const MAX_TOOL_RESULT_BYTES = 64 * 1024;
 const MAX_TEXT_CHARS = 2000;
 const MAX_ERROR_CHARS = 1000;
+/**
+ * Claims allowed for the events this module enqueues. Higher than the inbox
+ * default: an approval event that fails for good leaves its approval to the
+ * stuck-approval sweep in expireApprovals(), which is slower.
+ */
+const APPROVAL_EVENT_MAX_ATTEMPTS = 20;
 
 interface ApprovalRow {
   id: string;
@@ -219,7 +226,7 @@ function insertEventIf(
       WHERE EXISTS (SELECT 1 FROM agent_approvals WHERE id = ? AND principal = ? AND status = ?)
      ON CONFLICT (principal, source, source_id) DO NOTHING`,
   ).bind(crypto.randomUUID(), ev.principal, APPROVAL_SOURCE, ev.sourceId, ev.kind, payload,
-    DEFAULT_MAX_ATTEMPTS, ev.now, ev.now, ev.now, ev.token, ev.principal, ev.guardStatus);
+    APPROVAL_EVENT_MAX_ATTEMPTS, ev.now, ev.now, ev.now, ev.token, ev.principal, ev.guardStatus);
 }
 
 /**
@@ -230,6 +237,7 @@ function closeDeferredEvent(db: D1Database, principal: string, eventId: string, 
   return db.prepare(
     `UPDATE agent_events SET status = 'done', updated_at = ?
       WHERE id = ? AND principal = ? AND status = 'deferred'
+        AND defer_reason LIKE 'awaiting approval %'
         AND NOT EXISTS (SELECT 1 FROM agent_approvals WHERE principal = ? AND event_id = ? AND status = 'pending')`,
   ).bind(now, eventId, principal, principal, eventId);
 }
@@ -308,8 +316,9 @@ export async function requestApproval(db: D1Database, input: RequestApprovalInpu
   if (!['low', 'medium', 'high'].includes(priority)) throw new Error('approval: priority must be low, medium or high');
   const requestKey = optionalText(input.requestKey, 200) ?? await sha256(JSON.stringify([toolName, toolInput]));
 
-  const event = await db.prepare('SELECT id FROM agent_events WHERE id = ? AND principal = ?').bind(eventId, principal).first();
+  const event = await db.prepare('SELECT status FROM agent_events WHERE id = ? AND principal = ?').bind(eventId, principal).first<{ status: string }>();
   if (!event) throw new Error(`approval: event ${eventId} is not in ${principal}'s inbox`);
+  if (event.status !== 'claimed') throw new Error(`approval: event ${eventId} is ${event.status}; ask from the run that holds it`);
 
   const token = crypto.randomUUID();
   const ts = now.toISOString();
@@ -326,6 +335,9 @@ export async function requestApproval(db: D1Database, input: RequestApprovalInpu
       'SELECT * FROM agent_approvals WHERE principal = ? AND event_id = ? AND request_key = ?',
     ).bind(principal, eventId, requestKey).first<ApprovalRow>();
     if (!existing) throw new Error('approval: insert returned no row and no duplicate was found');
+    if (existing.tool_name !== toolName || existing.tool_input !== toolInput) {
+      throw new Error(`approval: requestKey ${requestKey} was already used on this event for a different call (token ${existing.id})`);
+    }
     return { token: existing.id, status: existing.status, expiresAt: existing.expires_at, agendaId: existing.agenda_id, duplicate: true };
   }
 
@@ -351,7 +363,11 @@ export async function requestApproval(db: D1Database, input: RequestApprovalInpu
 }
 
 /** The runner outcome for the event that asked: park it until the decision. */
-export function approvalOutcome(request: Pick<RequestApprovalResult, 'token'>): RunOutcome {
+export function approvalOutcome(request: Pick<RequestApprovalResult, 'token' | 'status'>): RunOutcome {
+  // A retried run can ask again after the decision (or expiry) already
+  // happened; its tool_result is on its way or delivered, so there is nothing
+  // to wait for. Parking the event then would leave it deferred for good.
+  if (request.status !== 'pending') return { status: 'done' };
   return { status: 'deferred', reason: `awaiting approval ${request.token}` };
 }
 
@@ -448,7 +464,7 @@ async function expireOne(db: D1Database, row: ApprovalRow, ts: string): Promise<
  * tool_result event, so the agent learns it won't happen. Returns the
  * principals that got an event, to notify their runners.
  */
-export async function expireApprovals(db: D1Database, opts: { now?: Date; limit?: number } = {}): Promise<{ expired: number; principals: string[] }> {
+export async function expireApprovals(db: D1Database, opts: { now?: Date; limit?: number } = {}): Promise<{ expired: number; stuck: number; principals: string[] }> {
   const ts = (opts.now ?? new Date()).toISOString();
   const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)));
   const due = await db.prepare(
@@ -459,7 +475,24 @@ export async function expireApprovals(db: D1Database, opts: { now?: Date; limit?
   for (const row of due.results ?? []) {
     if (await expireOne(db, row, ts)) { expired++; principals.add(row.principal); }
   }
-  return { expired, principals: [...principals] };
+  // Approved calls whose approval event failed for good (attempts used up,
+  // e.g. the isolate died mid-call on the last attempt) would otherwise never
+  // send a result. Finish them as failed. 'executing' means the call may
+  // have run, so the result says the outcome is unknown.
+  const stuckRows = await db.prepare(
+    `SELECT a.* FROM agent_approvals a
+       JOIN agent_events e ON e.principal = a.principal AND e.source = ? AND e.source_id = a.id
+      WHERE a.status IN ('approved', 'executing') AND e.status = 'failed'
+      LIMIT ?`,
+  ).bind(APPROVAL_SOURCE, limit).all<ApprovalRow>();
+  let stuck = 0;
+  for (const row of stuckRows.results ?? []) {
+    const error = row.status === 'executing'
+      ? 'the approval event failed while the call was running; outcome unknown, check before retrying by hand'
+      : 'the approval event failed before the call ran; it did not run';
+    if (await finish(db, row, row.status, { status: 'failed', error })) { stuck++; principals.add(row.principal); }
+  }
+  return { expired, stuck, principals: [...principals] };
 }
 
 /** A scheduled task (createAegisApp({ scheduledTasks })) that expires overdue requests every tick. */
@@ -536,7 +569,17 @@ async function finish(db: D1Database, row: ApprovalRow, from: ApprovalStatus, ou
       token: row.id, guardStatus: outcome.status, now: ts,
     }),
   ]);
-  return (results[0]?.meta?.changes ?? 0) > 0;
+  const changed = (results[0]?.meta?.changes ?? 0) > 0;
+  if (!changed && from === 'executing' && resultJson != null) {
+    // A newer run already reported "outcome unknown" (this run lost its lease
+    // mid-call). The agent got that answer; keep the real result on the row
+    // for the operator.
+    await db.prepare(
+      `UPDATE agent_approvals SET result = ?, error = COALESCE(error, '') || ' (the call later returned; see result)', updated_at = ?
+        WHERE id = ? AND status = 'failed' AND result IS NULL`,
+    ).bind(resultJson, ts, row.id).run();
+  }
+  return changed;
 }
 
 /**

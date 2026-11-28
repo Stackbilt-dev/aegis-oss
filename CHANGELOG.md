@@ -6,7 +6,7 @@
 - **Deferred approvals for the always-on run model (`@stackbilt/aegis-core/kernel/approvals`, #100 step 2).** A run can ask the operator to approve one tool call. On approval, core runs that call, at most once and with exactly the stored input. The outcome comes back to the agent as a `tool_result` inbox event that a fresh run handles. The session doesn't resume mid-loop.
   - **API:** `requestApproval` and `approvalOutcome` park the asking event as `deferred`. `decideApproval` decides a token once; a reused, unknown or expired token is refused. `withApprovals({ db, tools }, handler)` runs approved calls. `expireApprovals` and `createApprovalExpiryTask` expire overdue requests.
   - **Operator surfaces:** `createApprovalRoutes({ notify })` (`./routes/approvals`) provides `GET /api/approvals` and `POST /api/approvals/:token/approve|deny`. `APPROVAL_OPERATOR_TOOLS` and `handleApprovalOperatorTool` are the MCP equivalents.
-  - **Results:** every request ends in exactly one `tool_result` event: `executed`, `failed`, `denied` or `expired`.
+  - **Results:** every request ends in exactly one `tool_result` event: `executed`, `failed`, `denied` or `expired`. This relies on the expiry sweep, which also finishes approved requests whose approval event failed for good.
   - **Agenda:** each request writes an `[APPROVAL NEEDED]` agenda item. It is only a notification; resolving or dismissing it approves nothing.
   - **Opt-in:** nothing is mounted or wired by default.
   - **Migration:** the new table is in `schema.sql`; existing databases need `migrations/0007_agent_approvals.sql`. See [docs/agent-events.md#approvals](docs/agent-events.md#approvals).

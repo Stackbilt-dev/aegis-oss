@@ -22,6 +22,9 @@ const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.met
 const SCHEMA = read('../schema.sql');
 const MIGRATION = read('../migrations/0007_agent_approvals.sql');
 type DB = ReturnType<typeof createSqliteD1>;
+/** Put an event back in a run's hands, as when a run asks again on a retry. */
+const hold = (db: DB, id: string) =>
+  db.raw.prepare("UPDATE agent_events SET status = 'claimed', claim_id = 'c', lease_until = '2999-01-01T00:00:00.000Z' WHERE id = ?").run(id);
 
 const events = (db: DB) =>
   db.raw.prepare('SELECT id, source, source_id, kind, payload, status FROM agent_events ORDER BY created_at, rowid').all() as Array<Record<string, string>>;
@@ -86,6 +89,7 @@ describe('request', () => {
 
   it('the same call from a retried run gets the same token; a different call gets its own agenda item', async () => {
     const { db, eventId, approval } = await setup();
+    hold(db, eventId);
     const again = await requestApproval(db, { eventId, tool: { name: 'merge_pr', input: { repo: 'o/r', pr: 7 } }, summary: 'Merge o/r#7' });
     expect(again).toMatchObject({ token: approval.token, duplicate: true });
     const other = await requestApproval(db, { eventId, tool: { name: 'merge_pr', input: { repo: 'o/r', pr: 8 } }, summary: 'Merge o/r#8' });
@@ -97,6 +101,9 @@ describe('request', () => {
 
   it('refuses an event outside the principal\'s inbox, and bad input', async () => {
     const { db, eventId } = await setup();
+    // setup() left the event deferred: only the run holding it may ask.
+    await expect(requestApproval(db, { eventId, tool: { name: 'x' }, summary: 's' })).rejects.toThrow(/deferred/);
+    hold(db, eventId);
     await expect(requestApproval(db, { eventId, principal: 'other', tool: { name: 'x' }, summary: 's' })).rejects.toThrow(/inbox/);
     await expect(requestApproval(db, { eventId: 'nope', tool: { name: 'x' }, summary: 's' })).rejects.toThrow(/inbox/);
     await expect(requestApproval(db, { eventId, tool: { name: '' }, summary: 's' })).rejects.toThrow(/tool.name/);
@@ -155,6 +162,7 @@ describe('approve', () => {
     await runUntilIdle(db, boom);
     expect(results(db)).toEqual([expect.objectContaining({ status: 'failed', error: '409 conflict' })]);
 
+    hold(db, eventId);
     const other = await requestApproval(db, { eventId, tool: { name: 'delete_repo', input: {} }, summary: 'Delete' });
     await decideApproval(db, other.token, { decision: 'approve' });
     await runUntilIdle(db, boom);
@@ -214,9 +222,9 @@ describe('deny, reuse, expiry', () => {
   it('expireApprovals sweeps overdue requests once and reports their principals', async () => {
     const { db, approval } = await setup('ops');
     const later = new Date(Date.parse(approval.expiresAt) + 1);
-    expect(await expireApprovals(db, { now: new Date() })).toEqual({ expired: 0, principals: [] });
-    expect(await expireApprovals(db, { now: later })).toEqual({ expired: 1, principals: ['ops'] });
-    expect(await expireApprovals(db, { now: later })).toEqual({ expired: 0, principals: [] });
+    expect(await expireApprovals(db, { now: new Date() })).toEqual({ expired: 0, stuck: 0, principals: [] });
+    expect(await expireApprovals(db, { now: later })).toEqual({ expired: 1, stuck: 0, principals: ['ops'] });
+    expect(await expireApprovals(db, { now: later })).toEqual({ expired: 0, stuck: 0, principals: [] });
     expect(results(db)).toHaveLength(1);
   });
 
