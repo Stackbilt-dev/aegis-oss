@@ -188,11 +188,13 @@ scripts/local-ci.sh <head> <base>    # any local commits or refs
 scripts/local-ci.sh <head> -         # CI only, as on a push to main
 ```
 
-- It passed only if the last line is `PASS <sha>`. If that commit changes, run it again.
+- It passed only if the last line is `PASS <sha>`. `PASS (CI only) <sha>` means the governance checks were skipped. If that commit changes, run it again.
 - When you report a result, say that it's a local run, not an Actions check, and include any `WARNING` or `NOTE` lines. Whether it can stand in for Actions is up to the maintainer.
 - If you change a workflow's steps or Node version, update the script too.
 
 Run `scripts/local-ci.sh --help` for details, including how to use it with Windows worktrees.
+
+On Windows, `.sh` files you checked out before `.gitattributes` was added can keep CRLF line endings. If Bash can't run one and you haven't changed it, delete it and restore it with `git checkout -- <file>`.
 
 ## Pull Requests
 

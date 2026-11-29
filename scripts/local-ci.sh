@@ -22,7 +22,9 @@
 #   worktree made by Windows git. The main checkout can still check any
 #   worktree's commits by SHA.
 #
-# The last line is "PASS <sha>" only if every step ran and passed (exit 0).
+# The last line is "PASS <sha>" only if every step ran and passed (exit 0), or
+# "PASS (CI only) <sha>" when governance was skipped with "-". After a failed
+# install, the steps that need it are skipped and the result is FAIL.
 # The temp directory is removed after a pass and kept, with full logs, otherwise.
 
 set -uo pipefail
@@ -37,6 +39,11 @@ case "${1:-}" in -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;; esac
 PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '^/mnt/[a-z]/' | paste -sd: -)
 export PATH CI=true
 unset GITHUB_ACTIONS
+# Git hooks can set GIT_DIR and similar. Left set, the git commands below
+# would change that repo instead of the temp one.
+GIT_VARS=$(git rev-parse --local-env-vars) || die "git not found"
+# shellcheck disable=SC2086 # one name per word
+unset $GIT_VARS
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || die "can't open the scripts directory"
 SRC=$(git rev-parse --path-format=absolute --git-common-dir) || die "git can't read this repo (see the Windows note in --help)"
@@ -64,7 +71,7 @@ finish() {
   local status=$?
   if [ "$status" -eq 0 ]; then
     cd / && rm -rf -- "$DIR" || echo "local-ci: couldn't remove $DIR" >&2
-    echo "PASS $HEAD_SHA"
+    if [ "$BASE_SHA" = - ]; then echo "PASS (CI only) $HEAD_SHA"; else echo "PASS $HEAD_SHA"; fi
   else
     echo "FAIL $HEAD_SHA (logs and checkout kept in $DIR)"
   fi
@@ -91,7 +98,7 @@ if [ "$BASE_SHA" != - ] && ! git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA
 fi
 
 failed=0
-step() { # step <name> <directory> <command...>
+step() { # step <name> <directory> <command...>; returns the command's status
   local name=$1 dir=$2 status
   shift 2
   local log="$DIR/${name// /-}.log"
@@ -101,13 +108,17 @@ step() { # step <name> <directory> <command...>
   tail -n 15 "$log"
   echo "=== $name: exit $status"
   [ "$status" -eq 0 ] || failed=1
+  return "$status"
 }
 tools() { PATH="$DIR/tools/node_modules/.bin:$PATH"; echo "node $(node -v), pnpm $(pnpm -v)"; }
 
 tools
-step "CI install" web pnpm install --frozen-lockfile
-step "CI typecheck" web pnpm typecheck
-step "CI test" web pnpm test
+if step "CI install" web pnpm install --frozen-lockfile; then
+  step "CI typecheck" web pnpm typecheck
+  step "CI test" web pnpm test
+else
+  echo "SKIPPED: typecheck and tests (install failed)"
+fi
 
 if [ "$BASE_SHA" = - ]; then
   echo "Governance checks skipped (no base)."
@@ -117,14 +128,19 @@ else
     echo "NOTE: Node 20 not found, so governance runs on Node 22. The workflow uses Node 20."
   fi
   tools
-  step "Governance install" . pnpm install --frozen-lockfile
-  step "Governance validate" . npx charter validate --ci --format text --range "$BASE_SHA..$HEAD_SHA"
-  step "Governance drift" . npx charter drift --ci --format text
-  if [ -f .ai/manifest.adf ]; then
-    step "Governance doctor" . npx charter doctor --adf-only --ci --format text
-    step "Governance evidence" . npx charter adf evidence --auto-measure --ci --format text
+  # Without the local install, npx could download the unrelated npm package
+  # named "charter".
+  if step "Governance install" . pnpm install --frozen-lockfile; then
+    step "Governance validate" . npx charter validate --ci --format text --range "$BASE_SHA..$HEAD_SHA"
+    step "Governance drift" . npx charter drift --ci --format text
+    if [ -f .ai/manifest.adf ]; then
+      step "Governance doctor" . npx charter doctor --adf-only --ci --format text
+      step "Governance evidence" . npx charter adf evidence --auto-measure --ci --format text
+    fi
+    step "Governance audit" . npx charter audit --format json
+  else
+    echo "SKIPPED: charter steps (install failed)"
   fi
-  step "Governance audit" . npx charter audit --format json
 fi
 
 exit "$failed"
