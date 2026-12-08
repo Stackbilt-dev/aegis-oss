@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (2026-12-07)
 
 ### Added
 - **Scheduled tasks and agent messages as events (`@stackbilt/aegis-core/kernel/scheduled-events`, #100 step 5).** Opt-in: without it, every task still runs in the hourly cycle.
@@ -66,6 +66,15 @@
 - The `/health` HTML route no longer runs `SELECT MIN(created_at) FROM task_runs`, and `HealthData.uptimeHours` is gone. The page never displayed the value, and the query read the whole table on every request.
 
 ### Upgrade
+- **Required migrations.** A database created before 0.13.0 needs these six, in order, before you deploy 0.13.0. Fresh installs get all of them from `schema.sql`. `pnpm run setup` applies them for you; to apply them by hand, run `npx wrangler d1 execute <db> --remote --file=migrations/<file>` for each:
+  1. `0003_task_runs_created_index.sql`, then run `PRAGMA optimize` once.
+  2. `0004_cc_tasks_approval.sql`. Can't be run twice; see below.
+  3. `0005_task_audit_chain.sql`. Safe to re-run.
+  4. `0006_agent_timers.sql`, for timers.
+  5. `0007_agent_approvals.sql`, for deferred approvals.
+  6. `0008_agent_outbox.sql`, for the outbox and run outcomes.
+
+  A 0.12.0 database with these applied has the same schema as a fresh 0.13.0 `schema.sql`. Without 0006–0008, the timer, approval and outbox APIs fail with `no such table`.
 - Existing databases: apply `migrations/0004_cc_tasks_approval.sql` (adds `approved_at`, `approved_by`) before deploying. Until it is applied, the task queue, sandbox dispatch, briefing, digest, task summary and dashboard fail with `no such column: approved_at`. Fresh installs get the columns from `schema.sql`. The migration can't be run twice (SQLite has no `ADD COLUMN IF NOT EXISTS`). Tasks approved on earlier versions were already rewritten to `operator`; their original authority wasn't kept, so they can't be restored. Before deploying, review pending issue-derived tasks that may have been approved that way, and cancel them or set them back to `proposed`: `SELECT id, title FROM cc_tasks WHERE status = 'pending' AND authority = 'operator' AND github_issue_number IS NOT NULL`. Operator-created tasks can also carry an issue number, so check each one rather than updating them all.
 
 ## 0.12.0 (2026-11-16)

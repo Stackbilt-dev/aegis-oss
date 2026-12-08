@@ -1,4 +1,4 @@
--- Unreleased (after 0.12.0): approving a proposed task records who and when, and keeps the
+-- 0.13.0: approving a proposed task records who and when, and keeps the
 -- authority 'proposed' so the task still runs isolated (worktree + PR,
 -- never in the operator's checkout).
 --
