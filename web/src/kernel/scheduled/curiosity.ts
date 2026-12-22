@@ -2,6 +2,7 @@ import { createIntent, dispatch, type EdgeEnv } from '../dispatch.js';
 import { getRecentHeartbeats } from '../memory/index.js';
 import { operatorConfig } from '../../operator/index.js';
 import { type HeartbeatCheck } from './heartbeat.js';
+import { searchPastConversations } from '../mindspring-search.js';
 
 // ─── Curiosity Cycles (#66) ───────────────────────────────────
 
@@ -163,15 +164,12 @@ export async function gatherCuriosityTopics(env: EdgeEnv): Promise<CuriosityCand
     try {
       const queryResults = await Promise.allSettled(
         thinTopicSeeds.slice(0, 3).map(async (seed) => {
-          const res = await mindspringFetcher.fetch('https://mindspring/api/v2/workspaces/aegis-daemon/search', {
-            method: 'POST',
-            signal: AbortSignal.timeout(1500),
-            headers: { Authorization: `Bearer ${mindspringToken}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: seed, limit: 5, threshold: 0.5 }),
-          });
-          if (!res.ok) return { seed, count: 0 };
-          const data = await res.json<{ results: Array<{ title: string; score: number }> }>();
-          return { seed, count: (data.results ?? []).length };
+          const hits = await searchPastConversations(
+            { mindspringFetcher, mindspringToken },
+            seed,
+            { limit: 5, threshold: 0.5, signal: AbortSignal.timeout(1500) },
+          );
+          return { seed, count: hits.length };
         })
       );
       for (const r of queryResults) {
