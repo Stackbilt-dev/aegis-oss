@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0 (2026-12-07)
+## 0.13.0 (2026-12-23)
 
 ### Added
 - **Scheduled tasks and agent messages as events (`@stackbilt/aegis-core/kernel/scheduled-events`, #100 step 5).** Opt-in: without it, every task still runs in the hourly cycle.
