@@ -173,7 +173,9 @@ export async function gatherCuriosityTopics(env: EdgeEnv): Promise<CuriosityCand
         })
       );
       for (const r of queryResults) {
-        if (r.status === 'fulfilled' && r.value.count > 0) {
+        if (r.status === 'rejected') {
+          console.warn('[curiosity] MindSpring search failed:', r.reason instanceof Error ? r.reason.message : String(r.reason));
+        } else if (r.value.count > 0) {
           candidates.push({
             topic: `"${r.value.seed}" appears in conversation history but has thin memory coverage`,
             reason: `${r.value.count} MindSpring matches vs ≤2 memory entries — consolidation gap`,

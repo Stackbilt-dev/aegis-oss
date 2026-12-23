@@ -3,15 +3,19 @@
 const WORKSPACE_SEARCH = 'https://mindspring/api/v2/workspaces/aegis-daemon/search';
 
 /**
- * The notebook that holds a copy of the wiki. The workspace search covers every
- * notebook, and callers present what it finds as past conversations, so pages
- * from this one are left out.
+ * The notebook where Claude and Codex sessions are archived. The workspace search
+ * covers every notebook, also the wiki copy and the facts that core exports, and
+ * callers present what they get as past conversations, so only hits from this one count.
+ *
+ * Don't switch to the notebook's own search to save the filtering: MindSpring first
+ * joins all its sources with all its chunks to count them, which takes seconds once
+ * there are hundreds of sessions.
  */
-export const WIKI_NOTEBOOK_TITLE = 'AEGIS Wiki';
+export const SESSION_NOTEBOOK_TITLE = 'session_history';
 
 /**
- * The most MindSpring returns. Wiki pages are dropped after the search, so ask
- * for enough that they don't take all the places.
+ * The most MindSpring returns. Other notebooks are dropped after the search, so ask
+ * for as many as possible. They can still take all the places.
  */
 const SEARCH_LIMIT = 50;
 
@@ -24,7 +28,7 @@ export interface MindSpringResult {
   notebook_title?: string | null;
 }
 
-/** At most `limit` hits, best first. Empty when MindSpring answers with an error; throws when it can't be reached. */
+/** At most `limit` hits, best first. Throws when MindSpring can't be reached or answers with an error. */
 export async function searchPastConversations(
   env: { mindspringFetcher: Fetcher; mindspringToken: string },
   query: string,
@@ -36,7 +40,13 @@ export async function searchPastConversations(
     body: JSON.stringify({ query, limit: SEARCH_LIMIT, threshold }),
     ...(signal ? { signal } : {}),
   });
-  if (!res.ok) return [];
-  const data = await res.json<{ results?: MindSpringResult[] }>();
-  return (data.results ?? []).filter((hit) => hit.notebook_title !== WIKI_NOTEBOOK_TITLE).slice(0, limit);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const { results = [], note } = await res.json<{ results?: MindSpringResult[]; note?: string }>();
+  // MindSpring's own reason why nothing can be found yet, such as a missing upgrade step.
+  if (note) console.warn('[mindspring-search]', note);
+  const sessions = results.filter((hit) => hit.notebook_title === SESSION_NOTEBOOK_TITLE);
+  if (results.length >= SEARCH_LIMIT && sessions.length < limit) {
+    console.warn(`[mindspring-search] Other notebooks took ${results.length - sessions.length} of ${results.length} places, sessions may be missing`);
+  }
+  return sessions.slice(0, limit);
 }
