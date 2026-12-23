@@ -61,7 +61,7 @@ function makeFragment(id: string, content: string, topic: string, confidence = 0
 // ─── MindSpring Fetcher Mock Factory ───────────────────────────
 
 function createMockMindspring(
-  results: Array<{ id: string; title: string; text: string; score: number }> = [],
+  results: Array<{ id: string; title: string; text: string; score: number; notebook_title?: string | null }> = [],
   opts?: { ok?: boolean; throws?: boolean },
 ): Fetcher {
   const ok = opts?.ok ?? true;
@@ -73,7 +73,8 @@ function createMockMindspring(
       return {
         ok,
         status: ok ? 200 : 500,
-        json: async () => ({ results }),
+        // Hits are archived sessions unless a test says otherwise
+        json: async () => ({ results: results.map((hit) => ({ notebook_title: 'session_history', ...hit })) }),
       };
     }),
     connect: vi.fn() as any,
@@ -302,6 +303,35 @@ describe('recall-pipeline: Stage 3.5 MindSpring', () => {
     expect(result.facts[0].score).toBeGreaterThan(result.facts[1].score);
   });
 
+  it('takes archived sessions only, and still fills the 5 places with them', async () => {
+    const hits = (count: number, prefix: string, notebook_title: string | null) =>
+      Array.from({ length: count }, (_, n) => ({ id: `${prefix}-${n}`, title: `${prefix} ${n}`, text: 'Text', score: 0.6, notebook_title }));
+    const ms = createMockMindspring([...hits(30, 'wiki', 'AEGIS Wiki'), ...hits(9, 'fact', 'Infrastructure'), ...hits(1, 'unknown', null), ...hits(7, 's', 'session_history')]);
+
+    const result = await recallForQuery('router', { db: emptyDb(), mindspringFetcher: ms, mindspringToken: 'test-token' });
+
+    expect(result.facts.map((f) => f.id)).toEqual(['ms:s-0', 'ms:s-1', 'ms:s-2', 'ms:s-3', 'ms:s-4']);
+    expect(result.mindspringHits).toBe(5);
+  });
+
+  it('logs a failed search, MindSpring\'s own note, and other notebooks taking all the places', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const logged = async (mindspringFetcher: Fetcher) => {
+      warn.mockClear();
+      await recallForQuery('router', { db: emptyDb(), mindspringFetcher, mindspringToken: 'test-token' });
+      return warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    };
+    const pages = Array.from({ length: 50 }, (_, n) => ({ id: `w-${n}`, title: 'Page', text: 'Wiki', score: 0.9, notebook_title: 'AEGIS Wiki' }));
+    try {
+      expect(await logged(createMockMindspring([], { ok: false }))).toContain('[recall] MindSpring search failed: HTTP 500');
+      expect(await logged({ fetch: async () => Response.json({ results: [], note: 'Not searchable yet' }) } as unknown as Fetcher)).toContain('Not searchable yet');
+      expect(await logged(createMockMindspring(pages))).toContain('took 50 of 50 places');
+      expect(await logged(createMockMindspring(pages.slice(1)))).toBe('');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('records mindspring_ms in timing', async () => {
     const ms = createMockMindspring([]);
 
@@ -398,7 +428,7 @@ describe('recall-pipeline: MindSpring + Memory Worker fusion', () => {
     expect(result.facts[0].semantic_score).toBe(0.72);
   });
 
-  it('uses v2 workspace search endpoint with POST body { query, limit: 5, threshold: 0.4 }', async () => {
+  it('uses v2 workspace search endpoint with POST body { query, limit: 50, threshold: 0.4 }', async () => {
     const ms = createMockMindspring([]);
 
     await recallForQuery('what is AEGIS?', {
@@ -415,7 +445,7 @@ describe('recall-pipeline: MindSpring + Memory Worker fusion', () => {
     expect(url).toBe('https://mindspring/api/v2/workspaces/aegis-daemon/search');
     expect(reqInit.method).toBe('POST');
     expect(body.query).toContain('what is AEGIS?');
-    expect(body.limit).toBe(5);
+    expect(body.limit).toBe(50);
     expect(body.threshold).toBe(0.4);
   });
 
