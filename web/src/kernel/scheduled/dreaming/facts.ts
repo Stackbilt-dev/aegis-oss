@@ -118,6 +118,27 @@ export async function fetchConversationThreads(env: EdgeEnv): Promise<string[]> 
   return threadContents;
 }
 
+/**
+ * Joins the blocks from fetchConversationThreads into at most maxChars. Short blocks fit whole and
+ * the rest share what is left, so none is dropped. A cut thread keeps its newest messages; a cut
+ * session digest keeps its start, where the summary is.
+ */
+export function fitThreads(blocks: string[], maxChars: number): string {
+  const sizes = blocks.map(block => block.length);
+  let left = maxChars - 2 * (blocks.length - 1);
+  const shortestFirst = blocks.map((_, i) => i).sort((a, b) => sizes[a] - sizes[b]);
+  shortestFirst.forEach((block, n) => {
+    sizes[block] = Math.min(sizes[block], Math.floor(left / (blocks.length - n)));
+    left -= sizes[block];
+  });
+  return blocks.map((block, i) => {
+    if (block.length <= sizes[i]) return block;
+    if (!block.startsWith('--- Thread ')) return block.slice(0, sizes[i]);
+    const head = `${block.slice(0, block.indexOf('\n'))}\n(Earlier messages cut.)\n`;
+    return head + block.slice(block.length - Math.max(0, sizes[i] - head.length));
+  }).join('\n\n');
+}
+
 // ─── Context Gathering ───────────────────────────────────────
 
 async function fetchBizopsContext(env: EdgeEnv): Promise<string> {
@@ -175,7 +196,7 @@ async function fetchTaskHealthContext(db: D1Database): Promise<string> {
 export async function extractFacts(env: EdgeEnv, threadContents: string[]): Promise<DreamingResult | null> {
   const bizopsContext = await fetchBizopsContext(env);
   const taskHealthContext = await fetchTaskHealthContext(env.db);
-  const userPrompt = `${threadContents.join('\n\n').slice(0, 25000)}${bizopsContext}${taskHealthContext}`;
+  const userPrompt = `${fitThreads(threadContents, 25000)}${bizopsContext}${taskHealthContext}`;
 
   let rawResponse: string;
   try {

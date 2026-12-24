@@ -109,6 +109,7 @@ describe('Claude provider executor', () => {
         },
       ],
       messages: [
+        { role: 'user', content: '(Start of the available conversation history.)' },
         { role: 'assistant', content: 'prior answer' },
         { role: 'user', content: 'what happened?' },
       ],

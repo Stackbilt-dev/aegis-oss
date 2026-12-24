@@ -3,6 +3,7 @@
 
 import type { EdgeEnv } from '../../dispatch.js';
 import { recordMemory as recordMemoryAdapter } from '../../memory-adapter.js';
+import { fitThreads } from './facts.js';
 import { askWorkersAiOrGroq, parseJsonResponse } from './llm.js';
 
 const PERSONA_SYSTEM = `You analyze conversations to extract personality dimensions — how someone thinks, communicates, decides, and what they value. You are NOT extracting facts or preferences. You are observing behavioral patterns.
@@ -42,7 +43,7 @@ export async function extractPersonaDimensions(env: EdgeEnv, threadContents: str
 
   let rawResponse: string;
   try {
-    rawResponse = await askWorkersAiOrGroq(env, PERSONA_SYSTEM, threadContents.join('\n\n').slice(0, 15000), true);
+    rawResponse = await askWorkersAiOrGroq(env, PERSONA_SYSTEM, fitThreads(threadContents, 15000), true);
   } catch (err) {
     console.warn('[dreaming:persona] LLM call failed:', err instanceof Error ? err.message : String(err));
     return 0;

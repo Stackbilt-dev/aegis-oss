@@ -3,9 +3,10 @@
 ## Unreleased
 
 ### Fixed
-- **Long conversations use their latest messages.** `getConversationHistory` returned the first messages of a conversation, so `/api/message` stopped seeing recent turns after 4 to 10 messages. It now returns the latest ones, oldest first, and starts at a user message.
+- **Long conversations use their latest messages.** `getConversationHistory` returned the first messages of a conversation, so chat stopped seeing recent turns after 4 to 10 messages. It now returns the latest ones, oldest first. This changes `/api/message`, `/api/message/stream`, the WebSocket chat, the `aegis_chat` MCP tool, and any code of yours that calls it. The history can now start with an assistant message; Claude requests then get a short placeholder user line first.
 - **Dreaming reads the latest 40 messages of a thread.** It read the first 40, so a longer thread's recent messages were missed.
-- **Messages saved in the same second stay in order** in all of these and in conversation fact extraction, which read them backwards.
+- **Text too long for the prompt loses its oldest messages, not its newest.** Dreaming (facts and persona) and conversation fact extraction kept the start. In dreaming, long threads now share the space, so later ones aren't dropped.
+- **Messages saved in the same second stay in order** in `getConversationHistory`, dreaming and conversation fact extraction, which read them backwards.
 
 ## 0.13.0 (2026-12-23)
 

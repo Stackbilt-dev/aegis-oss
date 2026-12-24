@@ -4,6 +4,7 @@
 import { createLLMProviderFactory, type LLMMessage, type Tool, type ToolCall, type ToolResult as LLMToolResult } from '@stackbilt/llm-providers';
 import { McpClient } from './mcp-client.js';
 import { budgetConversationHistory } from './kernel/memory/index.js';
+import { startWithUser } from './kernel/memory/episodic.js';
 import { buildLLMProviderFactory } from './kernel/provider-factory.js';
 import {
   buildContext,
@@ -146,7 +147,7 @@ function buildClaudeProviderFactory(config: ClaudeConfig) {
 
 function initialMessages(conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>, userText: string): LLMMessage[] {
   return [
-    ...budgetConversationHistory(conversationHistory).map(message => ({
+    ...startWithUser(budgetConversationHistory(conversationHistory)).map(message => ({
       role: message.role,
       content: message.content,
     })),
