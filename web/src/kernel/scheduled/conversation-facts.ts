@@ -133,7 +133,7 @@ export async function runConversationFactExtraction(env: EdgeEnv): Promise<void>
     const messages = await env.db.prepare(`
       SELECT role, content FROM messages
       WHERE conversation_id = ?
-      ORDER BY created_at DESC
+      ORDER BY created_at DESC, rowid DESC
       LIMIT ?
     `).bind(conv.id, MAX_MESSAGES_PER_CONV).all<{ role: string; content: string }>();
 

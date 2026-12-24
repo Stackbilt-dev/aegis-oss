@@ -193,15 +193,23 @@ export async function getAllEpisodeStatsByComplexity(
 
 // ─── Conversation History ───────────────────────────────────
 
+/**
+ * The latest `limit` messages, oldest first. Reads newest first, because LIMIT on an ascending
+ * query keeps the oldest and a long conversation never reaches its recent turns. created_at has
+ * one-second resolution, so rowid (insertion order) breaks ties. Leading assistant messages are
+ * dropped: the window can start mid-turn, and Anthropic expects a user message first.
+ */
 export async function getConversationHistory(
   db: D1Database,
   conversationId: string,
   limit: number = 20,
 ): Promise<Array<{ role: 'user' | 'assistant'; content: string }>> {
   const result = await db.prepare(
-    'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ?'
+    'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?'
   ).bind(conversationId, limit).all();
-  return result.results as unknown as Array<{ role: 'user' | 'assistant'; content: string }>;
+  const history = (result.results as unknown as Array<{ role: 'user' | 'assistant'; content: string }>).slice().reverse();
+  const firstUser = history.findIndex(m => m.role === 'user');
+  return firstUser === -1 ? [] : history.slice(firstUser);
 }
 
 // ─── Token-aware history budgeting ──────────────────────────

@@ -79,13 +79,14 @@ export async function fetchConversationThreads(env: EdgeEnv): Promise<string[]> 
 
   const threadContents: string[] = [];
   for (const { conversation_id } of threads.results) {
+    // The latest 40: the thread was picked for its activity in the last 24 hours.
     const messages = await env.db.prepare(
-      'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 40'
+      'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 40'
     ).bind(conversation_id).all<{ role: string; content: string }>();
 
     if (messages.results.length < 2) continue;
 
-    const threadText = messages.results.map(m =>
+    const threadText = messages.results.slice().reverse().map(m =>
       `${m.role === 'user' ? 'User' : 'AEGIS'}: ${m.content.slice(0, 1500)}`
     ).join('\n');
 
