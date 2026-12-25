@@ -64,7 +64,7 @@ function createApp(db: ReturnType<typeof createMockDb>) {
 
   const originalFetch = app.fetch.bind(app);
   app.fetch = (req: Request, ...rest: any[]) => {
-    const env = { DB: db, AEGIS_TOKEN: 'test-token', MEMORY: { health: () => Promise.resolve({ active_fragments: 0 }) } };
+    const env = { DB: db, AEGIS_TOKEN: 'test-token', MEMORY: { recall: () => Promise.resolve([]), health: () => Promise.resolve({ active_fragments: 0 }) } };
     const ctx = { waitUntil: vi.fn(), passThroughOnException: vi.fn() };
     return originalFetch(req, env, ctx);
   };

@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { Env } from '../types.js';
 import { getAllProcedures } from '../kernel/memory/index.js';
+import { checkMemoryRead } from '../kernel/memory-recall.js';
 import { VERSION } from '../version.js';
 import { healthPage, type HealthData } from '../health-page.js';
 
@@ -98,6 +99,9 @@ health.get('/health', async (c) => {
     status: (docsSyncAgeHours == null || docsSyncAgeHours > 168 ? 'alert' : docsSyncAgeHours > 48 ? 'warn' : 'ok') as 'ok' | 'warn' | 'alert',
   };
 
+  // Can memories be read? Callers carry on without them, so nothing else shows it.
+  const memory = await checkMemoryRead(c.env.MEMORY, 'aegis');
+
   // JSON response for programmatic consumers (?format=json, explicit Accept, curl)
   const accept = c.req.header('accept') ?? '';
   const wantsJson = c.req.query('format') === 'json'
@@ -106,12 +110,14 @@ health.get('/health', async (c) => {
   if (wantsJson) {
     const costHealth = await loadCostHealth(c.env.DB);
     return c.json({
-      status: 'ok',
+      // HTTP stays 200: AEGIS still answers, but without its memories.
+      status: memory.status === 'error' ? 'degraded' : 'ok',
       service: 'aegis-web',
       version: appVersion ?? VERSION,
       mode: 'edge-native',
       timestamp: new Date().toISOString(),
       kernel,
+      memory,
       tasks_24h: taskStats.results,
       docs_sync_status: docsSyncStatus,
       cost_health: costHealth,
@@ -136,6 +142,7 @@ health.get('/health', async (c) => {
     agendaCount: agendaRow?.c ?? 0,
     goalCount: goalRow?.c ?? 0,
     docsSyncStatus,
+    memoryReadFailed: memory.status === 'error',
   };
 
   return c.html(healthPage(healthData));

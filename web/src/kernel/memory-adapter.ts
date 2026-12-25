@@ -6,6 +6,7 @@
 // Memory Worker is the sole semantic store. D1 is for operational state only.
 
 import type { MemoryServiceBinding, MemoryFragmentResult, MemoryStatsResult, MemoryStoreRequest } from '../types.js';
+import { recallFragments } from './memory-recall.js';
 import { estimateTokens } from './memory/episodic.js';
 import { classifyMemoryTopic, type MemoryTopicClassification } from './classify-memory-topic.js';
 
@@ -66,7 +67,7 @@ export async function recordMemory(
     try {
       const keywords = [...tokenize(fact)].slice(0, 5).join(' ');
       if (keywords) {
-        const existing = await mem.recall(TENANT, { keywords, topic, limit: 5 });
+        const existing = await recallFragments(mem, TENANT, { keywords, topic, limit: 5 });
         for (const entry of existing) {
           const sim = jaccardSimilarity(fact, entry.content);
           if (sim >= DEDUP_SIMILARITY_THRESHOLD) {
@@ -156,7 +157,7 @@ export async function getMemoryEntries(
   mem: MB, topic?: string, limit = 50,
 ): Promise<MemoryFragmentResult[]> {
   try {
-    return await mem.recall(TENANT, { topic, limit });
+    return await recallFragments(mem, TENANT, { topic, limit });
   } catch (err) {
     console.error('[memory-adapter] getMemoryEntries failed:', err);
     return [];
@@ -168,7 +169,7 @@ export async function searchMemoryByKeywords(
   mem: MB, query: string, limit = 10,
 ): Promise<Array<{ id: string; topic: string; fact: string; confidence: number }>> {
   try {
-    const fragments = await mem.recall(TENANT, { keywords: query, limit });
+    const fragments = await recallFragments(mem, TENANT, { keywords: query, limit });
     return fragments.map(f => ({ id: f.id, topic: f.topic, fact: f.content, confidence: f.confidence }));
   } catch (err) {
     console.error('[memory-adapter] searchMemoryByKeywords failed:', err instanceof Error ? err.message : String(err));
@@ -192,7 +193,7 @@ export async function getAllMemoryForContext(
 
   // Fire both reads in parallel: Worker core + Worker general
   // When query is provided, use keywords for relevance-ranked recall
-  const workerCorePromise = mem.recall(TENANT, { lifecycle: ['core'], limit: CORE_LIMIT })
+  const workerCorePromise = recallFragments(mem, TENANT, { lifecycle: ['core'], limit: CORE_LIMIT })
     .then(r => { coreFragments = r; })
     .catch(err => {
       console.error('[memory-adapter] getAllMemoryForContext core failed:', err instanceof Error ? err.message : String(err));
@@ -201,7 +202,7 @@ export async function getAllMemoryForContext(
   const generalRecallOpts = query
     ? { keywords: query, limit: GENERAL_LIMIT + 10 }
     : { limit: GENERAL_LIMIT + 10 };
-  const workerGeneralPromise = mem.recall(TENANT, generalRecallOpts)
+  const workerGeneralPromise = recallFragments(mem, TENANT, generalRecallOpts)
     .then(r => { workerGeneral = r; })
     .catch(err => {
       console.error('[memory-adapter] getAllMemoryForContext general failed:', err instanceof Error ? err.message : String(err));
@@ -295,6 +296,8 @@ export async function getAllMemoryForContext(
   return { text: '\n' + lines.join('\n'), ids: includedIds };
 }
 
+export { recallFragments, checkMemoryRead, MemoryFormatError, type MemoryReadStatus } from './memory-recall.js';
+
 // ─── recallMemory ───────────────────────────────────────────
 // No-op — Memory Worker auto-tracks recall in recall()
 export async function recallMemory(_mem: MB, _ids: string[]): Promise<void> {}
@@ -343,7 +346,7 @@ export async function getMemoryForConsolidation(
   mem: MB,
 ): Promise<Array<{ id: string; topic: string; fact: string }>> {
   try {
-    const fragments = await mem.recall(TENANT, { limit: 40 });
+    const fragments = await recallFragments(mem, TENANT, { limit: 40 });
     return fragments.map(f => ({ id: f.id, topic: f.topic, fact: f.content }));
   } catch (err) {
     console.error('[memory-adapter] getMemoryForConsolidation failed:', err);
@@ -356,7 +359,7 @@ export async function getAllMemoryForReflection(
   mem: MB,
 ): Promise<Array<{ id: string; topic: string; fact: string; confidence: number; source: string; strength: number; created_at: string; last_accessed_at: string }>> {
   try {
-    const fragments = await mem.recall(TENANT, { limit: 100 });
+    const fragments = await recallFragments(mem, TENANT, { limit: 100 });
     return fragments.map(f => ({
       id: f.id, topic: f.topic, fact: f.content, confidence: f.confidence,
       source: 'memory_worker', strength: f.strength,

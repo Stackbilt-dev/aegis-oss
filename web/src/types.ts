@@ -103,7 +103,7 @@ export interface Env {
 // ─── Memory Worker RPC interface (mirrors MemoryService)
 export interface MemoryServiceBinding {
   store(tenantId: string, fragments: MemoryStoreRequest[]): Promise<MemoryStoreResult>;
-  recall(tenantId: string, query: MemoryRecallQuery): Promise<MemoryFragmentResult[]>;
+  recall(tenantId: string, query: MemoryRecallQuery): Promise<MemoryRecallResponse>;
   forget(tenantId: string, filter: MemoryForgetFilter): Promise<number>;
   decay(tenantId: string): Promise<{ decayed: number; pruned: number; promoted: number }>;
   consolidate(tenantId: string): Promise<{ processed: number; merged: number; pruned: number; high_water_mark: string }>;
@@ -146,6 +146,11 @@ export interface MemoryRecallQuery {
   limit?: number;
   include_archived?: boolean;
 }
+
+/** Either format a memory service may use. Read it with recallFragments(). */
+export type MemoryRecallResponse =
+  | MemoryFragmentResult[]
+  | { fragments: MemoryFragmentResult[]; searched?: string[]; result_count?: number };
 
 export interface MemoryFragmentResult {
   id: string;

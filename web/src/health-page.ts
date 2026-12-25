@@ -12,6 +12,8 @@ export interface HealthData {
   agendaCount: number;
   goalCount: number;
   docsSyncStatus?: { lastSyncAge: number | null; status: 'ok' | 'warn' | 'alert' };
+  /** True when the memory service can't be read. */
+  memoryReadFailed?: boolean;
 }
 
 export function healthPage(data: HealthData): string {
@@ -23,8 +25,8 @@ export function healthPage(data: HealthData): string {
     ? Math.round((data.kernel.learned / kernelTotal) * 100)
     : 100;
 
-  const statusClass = totalErrors === 0 ? 'nominal' : totalErrors <= 2 ? 'degraded' : 'alert';
-  const statusText = totalErrors === 0 ? 'ALL SYSTEMS NOMINAL' : totalErrors <= 2 ? 'MINOR DEGRADATION' : 'ATTENTION REQUIRED';
+  const statusClass = data.memoryReadFailed ? 'alert' : totalErrors === 0 ? 'nominal' : totalErrors <= 2 ? 'degraded' : 'alert';
+  const statusText = data.memoryReadFailed ? 'MEMORY READS FAILING' : totalErrors === 0 ? 'ALL SYSTEMS NOMINAL' : totalErrors <= 2 ? 'MINOR DEGRADATION' : 'ATTENTION REQUIRED';
 
   const taskRows = data.tasks.map(t => {
     const status = t.errors === 0 ? 'ok' : 'err';

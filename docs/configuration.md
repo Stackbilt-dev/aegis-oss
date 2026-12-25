@@ -176,6 +176,8 @@ binding = "TAROTSCRIPT"
 service = "tarotscript-worker"
 ```
 
+The Memory Worker's `recall()` can return a list of fragments or an object with the list under `fragments`. If AEGIS can't read either, it keeps answering without memories, and `/health?format=json` shows `"status": "degraded"` with the reason under `memory`.
+
 ## Chat WebSocket Durable Object
 
 The `/chat/ws` route uses a Durable Object binding named `CHAT_SESSION` to keep terminal and browser chat sessions attached to one ordered stream.

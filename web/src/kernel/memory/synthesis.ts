@@ -10,6 +10,7 @@
 import type { EdgeEnv } from '../dispatch.js';
 import type { MemoryServiceBinding, MemoryFragmentResult } from '../../types.js';
 import { activateGraph } from './graph.js';
+import { recallFragments } from '../memory-recall.js';
 import { recallForQuery } from './recall.js';
 import { askGroqJson } from '../../groq.js';
 import { recordMemory } from '../memory-adapter.js';
@@ -69,7 +70,7 @@ export async function runCrossDomainSynthesis(env: EdgeEnv): Promise<void> {
     // Step 3: Fetch top entries from each topic by confidence
     const topicEntries = new Map<string, MemoryFragmentResult[]>();
     for (const topic of selectedTopics) {
-      const entries = await env.memoryBinding.recall(TENANT, {
+      const entries = await recallFragments(env.memoryBinding, TENANT, {
         topic,
         min_confidence: 0.5,
         limit: TOP_ENTRIES_PER_TOPIC,

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Memory services can return either recall format.** `recall()` may answer with a list or with `{ fragments: [...] }`. With the second, `/api/message` failed with `coreFragments.map is not a function`, and most other memory reads came back empty without an error. Any other format is now rejected and logged, with its key names but not its contents.
+- **Failed recalls are always logged.** Several callers ignored them.
+
+### Changed
+- **`/health` reports whether memories can be read.** Each request looks up one memory ID that doesn't exist, and waits up to 2 seconds. The JSON has a new `memory` field: `ok`, `not_configured`, or `error` with a `reason` (`unknown_format`, `timeout` or `unavailable`). On an error, the top-level `status` is `degraded` instead of `ok`, and the page shows a warning. The HTTP status stays 200.
+- **`MemoryServiceBinding.recall()` is typed as either format**, so code of yours that uses the result as a list no longer typechecks. Call `recallFragments(binding, tenantId, query)` from `@stackbilt/aegis-core/kernel/memory-adapter` instead.
+
 ## 0.13.1 (2026-12-24)
 
 Chat, dreaming and fact extraction use the newest messages of long conversations. No migration and no new exports, but prompts for long conversations change.

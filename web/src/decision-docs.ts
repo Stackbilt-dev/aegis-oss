@@ -7,6 +7,7 @@
 // Pure data assembly — no LLM synthesis, no hallucinated decisions.
 
 import type { EdgeEnv } from './kernel/dispatch.js';
+import { recallFragments } from './kernel/memory-recall.js';
 import type { MemoryFragmentResult } from './types.js';
 import { prLink } from './lib/pr-url.js';
 import { listIssues, listPullRequests, resolveRepoName } from './github.js';
@@ -49,7 +50,7 @@ export async function generateDecisionDoc(
   ] = await Promise.all([
     // 1. Semantic memory (Memory Worker hybrid recall)
     env.memoryBinding
-      ? env.memoryBinding.recall('aegis', { keywords: topic, limit: 20, min_confidence: 0.5 })
+      ? recallFragments(env.memoryBinding, 'aegis', { keywords: topic, limit: 20, min_confidence: 0.5 })
           .catch(() => [] as MemoryFragmentResult[])
       : Promise.resolve([] as MemoryFragmentResult[]),
 

@@ -4,6 +4,7 @@
 
 import type { EdgeEnv } from '../../dispatch.js';
 import { recordMemory as recordMemoryAdapter } from '../../memory-adapter.js';
+import { recallFragments } from '../../memory-recall.js';
 import { askWorkersAiOrGroq, parseJsonResponse } from './llm.js';
 
 const SYNTHESIS_SYSTEM = `You are a pattern synthesis engine. You receive facts from different domains stored in an AI agent's memory. Your job is to find NON-OBVIOUS structural connections between facts from DIFFERENT topics.
@@ -55,7 +56,7 @@ export async function runPatternSynthesis(env: EdgeEnv): Promise<number> {
 
   for (const topic of sampleTopics) {
     try {
-      const facts = await env.memoryBinding.recall('aegis', {
+      const facts = await recallFragments(env.memoryBinding, 'aegis', {
         topic,
         limit: 3,
         min_confidence: 0.7,
