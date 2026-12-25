@@ -7,10 +7,11 @@ Memory services can use either recall format, and `/health` shows when they stop
 ### Fixed
 - **Memory services can return either recall format.** `recall()` may answer with a list or with `{ fragments: [...] }`. With the second, `/api/message` failed with `coreFragments.map is not a function`, and most other memory reads came back empty without an error. Any other format is now rejected and logged, without its contents.
 - **Failed recalls are always logged.** Several callers ignored them.
+- **Saving a `core` fact again replaces it in either format.** With `{ fragments: [...] }`, the duplicate check failed silently, so `recordMemory` stored a second copy that was not marked `core` and kept the old one. This release doesn't clean up copies already stored.
 
 ### Changed
-- **`/health` reports whether the memory service answers in a known format.** Each request looks up one memory ID that doesn't exist, and waits up to 2 seconds. It misses failures that affect only searches. The JSON has a new `memory` field: `ok`, `not_configured`, or `error` with a `reason` (`unknown_format`, `timeout` or `unavailable`). On an error, the top-level `status` is `degraded` instead of `ok`, and the page shows a warning. The HTTP status stays 200, and `/about` still shows its live numbers.
-- **`MemoryServiceBinding.recall()` is typed as either format**, so code of yours that uses the result as a list no longer typechecks. Call `recallFragments(binding, tenantId, query)` from `@stackbilt/aegis-core/kernel/memory-adapter` instead.
+- **`/health` reports whether the memory service answers in a known format.** Each request looks up one memory ID that doesn't exist, and waits up to 2 seconds. `/health` needs no login, so anyone who can reach it can trigger the lookup. It misses failures that affect only searches. The JSON has a new `memory` field: `ok`, `not_configured`, or `error` with a `reason` (`unknown_format`, `timeout` or `unavailable`). On an error, the top-level `status` is `degraded` instead of `ok`, and the page shows a warning. The HTTP status stays 200, and `/about` still shows its live numbers.
+- **`MemoryServiceBinding.recall()` is typed as either format**, so code of yours that uses the result as a list no longer typechecks. Call `recallFragments(binding, tenantId, query)` from `@stackbilt/aegis-core/kernel/memory-adapter` instead. The new `MemoryRecallResponse` type is exported from the package root, `./core` and `./types`.
 
 ## 0.13.1 (2026-12-24)
 
