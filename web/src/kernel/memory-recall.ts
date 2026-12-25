@@ -78,6 +78,6 @@ export async function checkMemoryRead(
   try {
     return await Promise.race([read, timeout]);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
