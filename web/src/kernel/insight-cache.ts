@@ -3,6 +3,7 @@
 // Keyword-scored matching injects relevant cross-repo intelligence into dispatch context.
 
 import type { EdgeEnv } from './dispatch.js';
+import { recallFragments } from './memory-recall.js';
 
 interface InsightEntry {
   fact: string;
@@ -22,7 +23,7 @@ export async function fetchRelevantInsights(
   const now = Date.now();
   if (!cache || (now - cache.fetchedAt) > CACHE_TTL_MS) {
     try {
-      const fragments = await env.memoryBinding!.recall('aegis', {
+      const fragments = await recallFragments(env.memoryBinding!, 'aegis', {
         topic: 'cross_repo_insights',
         limit: 20,
         min_confidence: 0.75,

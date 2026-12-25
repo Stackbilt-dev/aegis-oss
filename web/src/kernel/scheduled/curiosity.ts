@@ -1,5 +1,6 @@
 import { createIntent, dispatch, type EdgeEnv } from '../dispatch.js';
 import { getRecentHeartbeats } from '../memory/index.js';
+import { recallFragments } from '../memory-recall.js';
 import { operatorConfig } from '../../operator/index.js';
 import { type HeartbeatCheck } from './heartbeat.js';
 import { searchPastConversations } from '../mindspring-search.js';
@@ -37,7 +38,7 @@ export async function gatherCuriosityTopics(env: EdgeEnv): Promise<CuriosityCand
   // Source 2: Low-confidence memories — things I'm unsure about
   if (env.memoryBinding) {
     try {
-      const lowConf = await env.memoryBinding.recall('aegis', { min_confidence: 0, limit: 20 });
+      const lowConf = await recallFragments(env.memoryBinding, 'aegis', { min_confidence: 0, limit: 20 });
       const low = lowConf.filter(f => f.confidence < 0.6).slice(0, 5);
       for (const m of low) {
         candidates.push({

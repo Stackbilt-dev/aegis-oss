@@ -1,6 +1,7 @@
 import { createIntent, dispatch, type EdgeEnv } from '../kernel/dispatch.js';
 import { getAllProcedures, getActiveAgendaItems, addAgendaItem, resolveAgendaItem, addGoal, updateGoalStatus, getActiveGoals } from '../kernel/memory/index.js';
 import { getMemoryEntries, recordMemory } from '../kernel/memory-adapter.js';
+import { recallFragments } from '../kernel/memory-recall.js';
 import { collectContractAlerts, parseTaskPreflight } from '../task-intelligence.js';
 import { generateDecisionDoc } from '../decision-docs.js';
 import { createDynamicTool, getDynamicTool, listDynamicTools, executeDynamicTool, invalidateToolCache } from '../kernel/dynamic-tools.js';
@@ -143,7 +144,7 @@ export async function toolAegisMemory(args: Record<string, unknown>, env: EdgeEn
   // no-op in practice, but it's the right belt-and-suspenders contract for
   // a lookup that the whole review workflow depends on.
   if (id) {
-    const results = await env.memoryBinding.recall('aegis', { id });
+    const results = await recallFragments(env.memoryBinding, 'aegis', { id });
     if (results.length === 0) {
       return { content: [{ type: 'text', text: JSON.stringify({ count: 0, entries: [], requested_id: id, note: 'Fragment not found by ID' }, null, 2) }] };
     }
@@ -166,7 +167,7 @@ export async function toolAegisMemory(args: Record<string, unknown>, env: EdgeEn
 
   if (query) {
     // Keyword search — most targeted, least context waste
-    fragments = await env.memoryBinding.recall('aegis', { keywords: query, topic, limit });
+    fragments = await recallFragments(env.memoryBinding, 'aegis', { keywords: query, topic, limit });
   } else {
     fragments = await getMemoryEntries(env.memoryBinding, topic);
   }

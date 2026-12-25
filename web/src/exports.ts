@@ -35,6 +35,7 @@ export type {
   MemoryStoreRequest,
   MemoryStoreResult,
   MemoryRecallQuery,
+  MemoryRecallResponse,
   MemoryFragmentResult,
   MemoryForgetFilter,
   MemoryStatsResult,

@@ -1148,22 +1148,18 @@ export function landingPage(): string {
         var label = document.getElementById('s-label');
         var ver = document.getElementById('s-version');
 
-        if (d.status === 'ok') {
-          dot.classList.add('online');
-          label.textContent = 'kernel online';
-          ver.textContent = 'v' + (d.version || '');
+        // A degraded kernel still answers and still reports its numbers.
+        var ok = d.status === 'ok';
+        dot.classList.add(ok ? 'online' : 'offline');
+        label.textContent = ok ? 'kernel online' : 'degraded';
+        ver.textContent = 'v' + (d.version || '');
 
-          var k = d.kernel || {};
-          document.getElementById('ls-status').textContent = 'Online';
-          document.getElementById('ls-version').textContent = d.version || '—';
-          document.getElementById('ls-learned').textContent = (k.learned || 0).toString();
-          document.getElementById('ls-learning').textContent = (k.learning || 0).toString();
-          document.getElementById('ls-degraded').textContent = (k.degraded || 0).toString();
-        } else {
-          dot.classList.add('offline');
-          label.textContent = 'degraded';
-          document.getElementById('ls-status').textContent = 'Degraded';
-        }
+        var k = d.kernel || {};
+        document.getElementById('ls-status').textContent = ok ? 'Online' : 'Degraded';
+        document.getElementById('ls-version').textContent = d.version || '—';
+        document.getElementById('ls-learned').textContent = (k.learned || 0).toString();
+        document.getElementById('ls-learning').textContent = (k.learning || 0).toString();
+        document.getElementById('ls-degraded').textContent = (k.degraded || 0).toString();
       })
       .catch(function() {
         document.getElementById('s-dot').classList.add('offline');

@@ -7,6 +7,7 @@
 // Design: research/2026-03-13-unified-graph-spike.md
 
 import { activateGraph } from './graph.js';
+import { recallFragments } from '../memory-recall.js';
 import { getAllBlocks } from './blocks.js';
 import { searchPastConversations, type MindSpringResult } from '../mindspring-search.js';
 import type { MemoryServiceBinding, MemoryFragmentResult } from '../../types.js';
@@ -117,7 +118,7 @@ export async function recallForQuery(
     if (!env.memoryBinding) return;
     const memoryStart = Date.now();
     try {
-      memoryFragments = await env.memoryBinding.recall(TENANT, {
+      memoryFragments = await recallFragments(env.memoryBinding, TENANT, {
         keywords: expandedQuery,
         limit: maxResults + 10, // fetch extra for fusion headroom
       });
