@@ -5,6 +5,7 @@ import { buildGroqSystemPrompt } from '../../operator/prompt-builder.js';
 import { buildContext, handleInProcessTool, callMcpWithRetry, resolveMcpTool } from '../../claude.js';
 import { toOpenAiTools } from '../../workers-ai-chat.js';
 import { getConversationHistory, budgetConversationHistory } from '../memory/index.js';
+import { startWithUser } from '../memory/episodic.js';
 import { buildLLMProviderFactory } from '../provider-factory.js';
 import type { KernelIntent } from '../types.js';
 import type { EdgeEnv } from '../dispatch.js';
@@ -73,7 +74,8 @@ export async function executeGptOss(
 
   const messages: LLMMessage[] = [
     { role: 'system', content: systemPrompt },
-    ...budgetConversationHistory(priorHistory).map(m => ({
+    // The factory can move this request to Claude when Workers AI is failing.
+    ...startWithUser(budgetConversationHistory(priorHistory)).map(m => ({
       role: m.role as 'user' | 'assistant',
       content: m.content,
     })),
