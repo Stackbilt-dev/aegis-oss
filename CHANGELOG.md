@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 (2026-12-24)
+
+Chat, dreaming and fact extraction use the newest messages of long conversations. No migration and no new exports, but prompts for long conversations change.
 
 ### Fixed
 - **Long conversations use their latest messages.** `getConversationHistory` returned the first messages of a conversation, so chat stopped seeing recent turns after 4 to 10 messages. It now returns the latest ones, oldest first. This changes `/api/message`, `/api/message/stream`, the WebSocket chat, the `aegis_chat` MCP tool, and any code of yours that calls it. The history can now start with an assistant message. The built-in Claude and gpt-oss executors then put a short placeholder user line first (gpt-oss because its requests can move to Claude when Workers AI is failing). **If you call `getConversationHistory` yourself** and your provider needs a user message first, add one.
