@@ -36,6 +36,8 @@ Compared with the workflow:
 
 The workflow uses `NPM_TOKEN` if that secret is set, and trusted publishing if not. The 0.11.2, 0.12.0 and 0.13.0 runs all used the token.
 
+**The token route is ending.** npm [says](https://docs.npmjs.com/about-access-tokens) it will stop granular access tokens from publishing new versions directly in January 2027. Before then, set up trusted publishing and delete the `NPM_TOKEN` secret, or publish by hand.
+
 ### npm trusted publishing (preferred, used only without `NPM_TOKEN`)
 
 Configure npm trusted publishing for package `@stackbilt/aegis-core`:
@@ -44,12 +46,13 @@ Configure npm trusted publishing for package `@stackbilt/aegis-core`:
 - Repository: `Stackbilt-dev/aegis-oss`
 - Workflow filename: `release.yml`
 - Environment: unset unless the workflow is updated to use a GitHub environment
+- Allowed actions: allow `npm publish`. By [default](https://docs.npmjs.com/trusted-publishers), a new configuration allows only staged publishing, which this workflow doesn't use.
 
 When trusted publishing is active, the workflow publishes with `pnpm publish --access public --no-git-checks`. npm automatically emits provenance for public packages published from public GitHub-hosted runners.
 
-### npm automation token
+### npm access token (until January 2027)
 
-Until trusted publishing is configured and verified, set the GitHub Actions secret `NPM_TOKEN` to a package-scoped npm automation token that can publish `@stackbilt/aegis-core`.
+Until trusted publishing is configured and verified, set the GitHub Actions secret `NPM_TOKEN` to a granular access token with "Read and write (publish and stage)" access to `@stackbilt/aegis-core`. If publishing requires two-factor authentication, the token also needs "Bypass 2FA". npm has removed its older automation tokens.
 
 When `NPM_TOKEN` is present, the workflow publishes with token auth:
 
