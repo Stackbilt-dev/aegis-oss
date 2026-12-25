@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAllMemoryForContext, getMemoryEntries, searchMemoryByKeywords } from '../src/kernel/memory-adapter.js';
 import { MemoryFormatError, checkMemoryRead, recallFragments } from '../src/kernel/memory-recall.js';
+import { landingPage } from '../src/landing.js';
 import { health } from '../src/routes/health.js';
 import { messages } from '../src/routes/messages.js';
 import type { MemoryServiceBinding } from '../src/types.js';
@@ -73,8 +74,9 @@ describe('when recall fails', () => {
     expect(logged()).not.toContain('private fact');
   });
 
-  it('names the keys it got', async () => {
-    await expect(recallFragments(binding(() => ({ items: [] })), 'aegis', {})).rejects.toThrow('object with keys: items');
+  it('says how many keys it got, not their names', async () => {
+    await expect(recallFragments(binding(() => ({ 'private fact': 1 })), 'aegis', {})).rejects.toThrow('object with 1 keys');
+    expect(logged()).not.toContain('private fact');
   });
 
   it('logs and rethrows an error from the service', async () => {
@@ -126,6 +128,37 @@ describe('/health', () => {
   it('shows the failure on the HTML page', async () => {
     expect(await (await get(binding(() => ({ items: [] })), 'text/html')).text()).toContain('MEMORY READS FAILING');
     expect(await (await get(binding(() => []), 'text/html')).text()).not.toContain('MEMORY READS FAILING');
+  });
+
+  const never = () => new Promise<never>(() => {});
+  it.each([
+    ['the memory service never answers', never, 'MEMORY READS FAILING'],
+    ['only the memory count never answers', () => [], 'ALL SYSTEMS NOMINAL'],
+  ])('still serves the HTML page when %s', async (_name, recall, banner) => {
+    vi.useFakeTimers();
+    const mem = Object.assign(binding(recall), { health: never });
+    const page = get(mem, 'text/html');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await (await page).text()).toContain(banner);
+  });
+
+  it.each([
+    ['ok', () => [], 'Online'],
+    ['degraded', () => ({ items: [] }), 'Degraded'],
+  ])('/about shows its live numbers when the status is %s', async (_name, recall, label) => {
+    const body = await (await get(binding(recall))).json();
+    const nodes: Record<string, { textContent: string; classList: { add(): void } }> = {};
+    const document = {
+      getElementById: (id: string) => (nodes[id] ??= { textContent: '', classList: { add() {} } }),
+      querySelectorAll: () => [],
+    };
+    const script = [...landingPage().matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((code) => code.includes('/health'))!;
+    const observer = class { observe() {} unobserve() {} };
+    new Function('fetch', 'document', 'IntersectionObserver', 'window', script)(
+      async () => ({ json: async () => body }), document, observer, { addEventListener() {} });
+    await vi.waitFor(() => expect(nodes['ls-status']?.textContent).toBe(label));
+    expect(nodes['ls-version'].textContent).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(nodes['ls-learned'].textContent).toBe('0');
   });
 
   it('gives up on a service that never answers', async () => {

@@ -16,10 +16,10 @@ export class MemoryFormatError extends Error {
   }
 }
 
-// Key names only: the values can hold private memories.
+// No key names or values: either could hold private memories.
 function describe(value: unknown): string {
-  if (value === null || typeof value !== 'object') return value === null ? 'null' : typeof value;
-  return `object with keys: ${Object.keys(value).slice(0, 10).join(', ') || 'none'}`;
+  if (value === null) return 'null';
+  return typeof value === 'object' ? `object with ${Object.keys(value).length} keys` : typeof value;
 }
 
 function toFragments(value: unknown): MemoryFragmentResult[] {
@@ -50,10 +50,24 @@ export type MemoryReadStatus =
   | { status: 'ok' | 'not_configured' }
   | { status: 'error'; reason: 'unknown_format' | 'timeout' | 'unavailable' };
 
+/** Settle with `onTimeout()` if the promise takes longer than `ms`. */
+export async function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
- * Check that memories can be read. It looks up an ID that doesn't exist, so it
- * returns no memories and shouldn't count as a use of any. The reason is safe
- * to show publicly; the details go to the log.
+ * Check that the memory service answers in a known format. It looks up an ID
+ * that doesn't exist, because a real search would count as using the memories
+ * it finds. So it misses failures that affect only searches. The reason is
+ * safe to show publicly; the details go to the log.
  */
 export async function checkMemoryRead(
   mem: MemoryServiceBinding | undefined,
@@ -61,13 +75,6 @@ export async function checkMemoryRead(
   timeoutMs = 2_000,
 ): Promise<MemoryReadStatus> {
   if (!mem) return { status: 'not_configured' };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<MemoryReadStatus>((resolve) => {
-    timer = setTimeout(() => {
-      console.error(`[memory] health check timed out after ${timeoutMs}ms`);
-      resolve({ status: 'error', reason: 'timeout' });
-    }, timeoutMs);
-  });
   const read = recallFragments(mem, tenantId, { id: 'health-check-does-not-exist', limit: 1 }).then(
     (): MemoryReadStatus => ({ status: 'ok' }),
     (err): MemoryReadStatus => ({
@@ -75,9 +82,8 @@ export async function checkMemoryRead(
       reason: err instanceof MemoryFormatError ? 'unknown_format' : 'unavailable',
     }),
   );
-  try {
-    return await Promise.race([read, timeout]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
+  return withTimeout(read, timeoutMs, () => {
+    console.error(`[memory] health check timed out after ${timeoutMs}ms`);
+    return { status: 'error', reason: 'timeout' };
+  });
 }

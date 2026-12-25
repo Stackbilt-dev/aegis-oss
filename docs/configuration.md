@@ -176,7 +176,7 @@ binding = "TAROTSCRIPT"
 service = "tarotscript-worker"
 ```
 
-The Memory Worker's `recall()` can return a list of fragments or an object with the list under `fragments`. If AEGIS can't read either, it keeps answering without memories, and `/health?format=json` shows `"status": "degraded"` with the reason under `memory`.
+The Memory Worker's `recall()` can return a list of fragments or an object with the list under `fragments`. If AEGIS can't read a reply, it answers without memories. `/health?format=json` then shows `"status": "degraded"` with the reason under `memory`, unless only searches fail: the check looks up a single ID.
 
 ## Chat WebSocket Durable Object
 

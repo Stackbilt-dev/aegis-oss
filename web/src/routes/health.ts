@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { Env } from '../types.js';
 import { getAllProcedures } from '../kernel/memory/index.js';
-import { checkMemoryRead } from '../kernel/memory-recall.js';
+import { checkMemoryRead, withTimeout } from '../kernel/memory-recall.js';
 import { VERSION } from '../version.js';
 import { healthPage, type HealthData } from '../health-page.js';
 
@@ -99,7 +99,7 @@ health.get('/health', async (c) => {
     status: (docsSyncAgeHours == null || docsSyncAgeHours > 168 ? 'alert' : docsSyncAgeHours > 48 ? 'warn' : 'ok') as 'ok' | 'warn' | 'alert',
   };
 
-  // Can memories be read? Callers carry on without them, so nothing else shows it.
+  // Does the memory service answer? Callers carry on without them, so nothing else shows it.
   const memory = await checkMemoryRead(c.env.MEMORY, 'aegis');
 
   // JSON response for programmatic consumers (?format=json, explicit Accept, curl)
@@ -126,9 +126,9 @@ health.get('/health', async (c) => {
 
   // Gather extra stats for the HTML dashboard (non-sensitive counts only)
   const [memoryRow, agendaRow, goalRow] = await Promise.all([
-    // Memory count from Memory Worker (sole knowledge store)
-    c.env.MEMORY
-      ? c.env.MEMORY.health().then(h => ({ c: h.active_fragments })).catch(() => ({ c: 0 }))
+    // Memory count from Memory Worker (sole knowledge store). Skipped or cut short so it can't hang the page.
+    memory.status === 'ok'
+      ? withTimeout(c.env.MEMORY.health().then(h => ({ c: h.active_fragments })).catch(() => ({ c: 0 })), 2_000, () => ({ c: 0 }))
       : Promise.resolve({ c: 0 }),
     c.env.DB.prepare("SELECT COUNT(*) as c FROM agent_agenda WHERE status = 'active'").first<{ c: number }>().catch(() => ({ c: 0 })),
     c.env.DB.prepare("SELECT COUNT(*) as c FROM agent_goals WHERE status = 'active'").first<{ c: number }>().catch(() => ({ c: 0 })),
