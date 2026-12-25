@@ -2,13 +2,16 @@
 // LIMIT, which keeps the oldest. Runs the real SQL on SQLite with schema.sql.
 
 import { readFileSync } from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { defaultCircuitBreakerManager } from '@stackbilt/llm-providers';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeClaudeChat } from '../src/claude.js';
 import { getConversationHistory, startWithUser } from '../src/kernel/memory/episodic.js';
+import { executeGptOss } from '../src/kernel/executors/workers-ai.js';
 import { runConversationFactExtraction } from '../src/kernel/scheduled/conversation-facts.js';
 import { extractFacts, fetchConversationThreads, fitThreads } from '../src/kernel/scheduled/dreaming/facts.js';
 import { extractPersonaDimensions } from '../src/kernel/scheduled/dreaming/persona.js';
 import type { EdgeEnv } from '../src/kernel/dispatch.js';
+import { createIntent } from '../src/kernel/dispatch.js';
 import { messages as messageRoutes } from '../src/routes/messages.js';
 import { createSqliteD1 } from './helpers/sqlite-d1.js';
 
@@ -96,6 +99,56 @@ describe('a history that starts with an assistant message', () => {
     await executeClaudeChat({ apiKey: 'sk-ant-test', model: 'claude-sonnet-4-6-20250618', db, channel: 'web', conversationId: ID, mcpClient: { listTools: async () => [], toAnthropicTools: () => [] } } as unknown as Parameters<typeof executeClaudeChat>[0], 'yes');
     expect(seen).toHaveLength(1);
     expect(seen[0].map((m) => [m.role, text(m.content)])).toEqual([['user', START], ['assistant', 'Shall I?'], ['user', 'yes']]);
+  });
+});
+
+describe('gpt-oss history', () => {
+  const MODEL = '@cf/openai/gpt-oss-120b';
+  const ask = (run: (model: string, input: { messages: Array<{ role: string; content: string }> }) => Promise<unknown>, count = 31) =>
+    executeGptOss(createIntent(ID, 'NEWQ'), {
+      db: conversation(count), ai: { run }, gptOssModel: MODEL,
+      anthropicApiKey: 'sk-ant-test', anthropicBaseUrl: 'https://api.anthropic.com', groqApiKey: '', bizopsToken: '',
+    } as unknown as EdgeEnv);
+  const turns = (messages: Array<{ role: string; content: unknown }>) =>
+    messages.filter((m) => m.role !== 'system').map((m) => [m.role, mentioned(text(m.content))[0] ?? text(m.content)]);
+  // The window is m22.-m31.; m31. is from the user and is replaced by the new message.
+  const expected = [
+    ['user', START],
+    ...range(22, 30).map((m, i) => [i % 2 ? 'user' : 'assistant', m]),
+    ['user', 'NEWQ'],
+  ];
+  const reset = () => defaultCircuitBreakerManager.reset('cloudflare');
+  beforeEach(reset);
+  afterEach(reset);
+
+  it('starts with a user message when one Workers AI failure diverts the next request to Claude', async () => {
+    const seen = fakeAnthropic();
+    const run = vi.fn(async () => { throw new Error('Workers AI is down'); });
+    await expect(ask(run)).rejects.toThrow('Workers AI is down');
+    expect(seen).toHaveLength(0);
+    // After a failure the breaker diverts a random share of requests. Pick this one.
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.999);
+    await ask(run).finally(() => random.mockRestore());
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveLength(1);
+    expect(turns(seen[0])).toEqual(expected);
+  });
+
+  it('starts with a user message when an open circuit breaker moves the request to Claude', async () => {
+    const seen = fakeAnthropic();
+    const breaker = defaultCircuitBreakerManager.getBreaker('cloudflare');
+    breaker.forceOpen();
+    const run = vi.fn(async () => ({ response: 'unused' }));
+    await ask(run);
+    expect(run).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+    expect(turns(seen[0])).toEqual(expected);
+  });
+
+  it('adds nothing when the history already starts with a user message', async () => {
+    const run = vi.fn(async (_model: string, _input: { messages: Array<{ role: string; content: string }> }) => ({ response: 'ok' }));
+    await ask(run, 3);
+    expect(turns(run.mock.calls[0][1].messages)).toEqual([['user', 'm1.'], ['assistant', 'm2.'], ['user', 'NEWQ']]);
   });
 });
 
