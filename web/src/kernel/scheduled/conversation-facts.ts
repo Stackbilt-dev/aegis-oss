@@ -133,7 +133,7 @@ export async function runConversationFactExtraction(env: EdgeEnv): Promise<void>
     const messages = await env.db.prepare(`
       SELECT role, content FROM messages
       WHERE conversation_id = ?
-      ORDER BY created_at DESC
+      ORDER BY created_at DESC, rowid DESC
       LIMIT ?
     `).bind(conv.id, MAX_MESSAGES_PER_CONV).all<{ role: string; content: string }>();
 
@@ -147,7 +147,8 @@ export async function runConversationFactExtraction(env: EdgeEnv): Promise<void>
 
     let rawResponse: string;
     try {
-      rawResponse = await askAi(env, EXTRACTION_SYSTEM, transcript.slice(0, 12000));
+      // Over the limit, keep the newest messages.
+      rawResponse = await askAi(env, EXTRACTION_SYSTEM, transcript.slice(-12000));
     } catch (err) {
       console.warn(`[conv-facts] LLM failed for ${conv.id}:`, err instanceof Error ? err.message : String(err));
       continue;

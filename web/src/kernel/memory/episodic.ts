@@ -193,15 +193,34 @@ export async function getAllEpisodeStatsByComplexity(
 
 // ─── Conversation History ───────────────────────────────────
 
+/**
+ * The latest `limit` messages, oldest first. Reads newest first, because LIMIT on an ascending
+ * query keeps the oldest and a long conversation never reaches its recent turns. created_at has
+ * one-second resolution, so rowid (insertion order) breaks ties. The window can start with an
+ * assistant message; see startWithUser.
+ */
 export async function getConversationHistory(
   db: D1Database,
   conversationId: string,
   limit: number = 20,
 ): Promise<Array<{ role: 'user' | 'assistant'; content: string }>> {
   const result = await db.prepare(
-    'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ?'
+    'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?'
   ).bind(conversationId, limit).all();
-  return result.results as unknown as Array<{ role: 'user' | 'assistant'; content: string }>;
+  return (result.results as unknown as Array<{ role: 'user' | 'assistant'; content: string }>).slice().reverse();
+}
+
+/**
+ * For requests to Anthropic: puts a user line in front of a history that starts with an assistant
+ * message. Its docs don't say whether a request may start with one. Dropping the message instead
+ * could lose what the user is replying to. Apply it last: budgeting can also cut mid-turn.
+ */
+export function startWithUser(
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  return history[0]?.role === 'assistant'
+    ? [{ role: 'user', content: '(Start of the available conversation history.)' }, ...history]
+    : history;
 }
 
 // ─── Token-aware history budgeting ──────────────────────────
