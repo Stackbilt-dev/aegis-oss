@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 (2026-12-24)
+
+Memory services can use either recall format, and `/health` shows when they stop answering. No migration. **Code that calls `recall()` directly may stop typechecking** (see Changed).
 
 ### Fixed
 - **Memory services can return either recall format.** `recall()` may answer with a list or with `{ fragments: [...] }`. With the second, `/api/message` failed with `coreFragments.map is not a function`, and most other memory reads came back empty without an error. Any other format is now rejected and logged, without its contents.
