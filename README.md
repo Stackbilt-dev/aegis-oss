@@ -271,7 +271,7 @@ AEGIS pairs with other Stackbilt open-source tools:
 - [AEGIS 0.8.0 Demo Script](docs/demo-script-0.8.0.md) — Browser console plus CLI proof path
 - [AEGIS 0.8.0 Proof of Work](docs/proof-of-work-0.8.0.md) — Release evidence and validation notes
 - [Sandbox Task Executor](docs/sandbox-executor.md) — Acceptance-gated pull requests from sandboxed coding tasks, including fork mode
-- [Publishing](docs/publishing.md) — Release workflow, npm trusted publishing, and token fallback
+- [Publishing](docs/publishing.md) — Release workflow, publishing by hand, and npm authentication
 
 ## Contributing
 

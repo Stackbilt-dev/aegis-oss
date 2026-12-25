@@ -1,23 +1,42 @@
 # Publishing
 
-`@stackbilt/aegis-core` is published from `web/` by the tag-triggered GitHub Actions workflow in `.github/workflows/release.yml`.
+`@stackbilt/aegis-core` is published from `web/`, either by the tag-triggered GitHub Actions workflow in `.github/workflows/release.yml` or by hand. Choose one before you push the tag, because **pushing any `v*` tag starts the workflow, and it will try to publish.**
 
-## Release trigger
+Before either route, `main` must have the new version in both `web/package.json` and `web/src/version.ts`, and a `CHANGELOG.md` entry. The workflow doesn't check that the tag matches the version.
+
+## Publish with the workflow
 
 Push a semver tag from `main`:
 
 ```bash
-git tag v0.8.0
-git push origin v0.8.0
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-The workflow installs dependencies, runs typecheck/tests, then publishes `web/package.json` to npm.
+The workflow installs dependencies, runs typecheck/tests, then publishes the package in `web/` to npm with provenance.
 
-## Authentication modes
+## Publish by hand
 
-The workflow supports two publish paths.
+From an up-to-date, clean checkout of `main`, after typecheck and tests pass:
 
-### Preferred: npm trusted publishing
+```bash
+cd web
+npm publish --access public
+npm view @stackbilt/aegis-core version
+```
+
+Push the tag only after npm shows the new version. The workflow still runs, and its Publish step fails with "You cannot publish over the previously published versions". That is expected.
+
+Compared with the workflow:
+
+- The version has no provenance attestation. 0.13.0 was published this way.
+- The package gets the line endings of your checkout. On Windows with `core.autocrlf=true`, that means CRLF in the published files.
+
+## Workflow authentication
+
+The workflow uses `NPM_TOKEN` if that secret is set, and trusted publishing if not. The 0.11.2, 0.12.0 and 0.13.0 runs all used the token.
+
+### npm trusted publishing (preferred, used only without `NPM_TOKEN`)
 
 Configure npm trusted publishing for package `@stackbilt/aegis-core`:
 
@@ -26,20 +45,20 @@ Configure npm trusted publishing for package `@stackbilt/aegis-core`:
 - Workflow filename: `release.yml`
 - Environment: unset unless the workflow is updated to use a GitHub environment
 
-When trusted publishing is active, the workflow publishes with `npm publish --access public`. npm automatically emits provenance for public packages published from public GitHub-hosted runners.
+When trusted publishing is active, the workflow publishes with `pnpm publish --access public --no-git-checks`. npm automatically emits provenance for public packages published from public GitHub-hosted runners.
 
-### Fallback: npm automation token
+### npm automation token
 
 Until trusted publishing is configured and verified, set the GitHub Actions secret `NPM_TOKEN` to a package-scoped npm automation token that can publish `@stackbilt/aegis-core`.
 
 When `NPM_TOKEN` is present, the workflow publishes with token auth:
 
 ```bash
-npm publish --provenance --access public
+pnpm publish --provenance --access public --no-git-checks
 ```
 
 Keep `id-token: write` in the workflow permissions so provenance can still be generated for the token-auth fallback.
 
 ## Validation
 
-A release is considered healthy when the tag-triggered workflow completes green and npm shows the tagged `web/package.json` version for `@stackbilt/aegis-core`.
+A release is healthy when npm shows the version from `web/package.json` for `@stackbilt/aegis-core`. If the workflow published it, its run must also be green. After a manual publish, the run fails at its Publish step as described above; a failure in an earlier step is a real problem.
